@@ -10432,6 +10432,19 @@ function renderQuestionPlan(plan, answers, questionResearch, answerEvidence, edi
   return parts.join('');
 }
 
+function renderGenerateLeftOut(leftOut) {
+  const left = leftOut || {};
+  const picks = [['meeting', 'meeting'], ['document', 'document'], ['research', 'research item']]
+    .filter(function(kind) { return left[kind[0]] > 0; })
+    .map(function(kind) { return left[kind[0]] + ' ' + kind[1] + (left[kind[0]] === 1 ? '' : 's'); });
+  return [
+    picks.length ? 'Left out because you can\'t open them: ' + picks.join(', ') + '. They stay saved in this task.' : '',
+    left.notes ? 'The AI\'s earlier notes are hidden because they may use something you can\'t open. Making them again replaces the saved ones for everyone.' : ''
+  ].filter(Boolean).map(function(text) {
+    return '<div class="review-block" style="margin-top:0.75rem">' + esc(text) + '</div>';
+  }).join('');
+}
+
 function renderGenerateTaskWorkspace() {
   const empty = document.getElementById('generateTaskEmpty');
   const workspace = document.getElementById('generateTaskWorkspace');
@@ -10497,6 +10510,7 @@ function renderGenerateTaskWorkspace() {
               : '<button class="doc-action-btn" type="button" data-gaction="start-fresh-run">Start Over</button>')
           : '') +
       '</div>' +
+      renderGenerateLeftOut(currentGenerateTask.left_out) +
     '</div>';
 
   if (step === 'setup') {
@@ -10564,6 +10578,7 @@ function renderGenerateTaskWorkspace() {
   } else if (step === 'research') {
     const chatHistory = currentGenerateTask.template_chat_history || [];
     const hasHistory = chatHistory.length > 0;
+    const notesHidden = !!(currentGenerateTask.left_out || {}).notes;
     const hasOutline = !!(templateDraft && (templateDraft.sections || []).length);
     const composerDisabled = !isEditable || !hasHistory ? ' disabled' : '';
     body.innerHTML = runSummaryBlock +
@@ -10592,7 +10607,7 @@ function renderGenerateTaskWorkspace() {
           '</div>' +
           (isEditable ? '<div class="todo-actions" style="margin-top:0.75rem">' +
             '<button class="accent-btn" data-gaction="build-questions"' + (hasOutline ? '' : ' disabled') + '>Approve Outline</button>' +
-            (hasHistory ? '<button class="doc-action-btn" type="button" data-gaction="run-quick-research">Rerun Research</button>' : '') +
+            (hasHistory || notesHidden ? '<button class="doc-action-btn" type="button" data-gaction="run-quick-research">Rerun Research</button>' : '') +
             (linkedResearch ? '<button class="doc-action-btn" type="button" data-preview-kind="research" data-preview-id="' + linkedResearch.id + '">Preview Research</button>' : '') +
           '</div>' : '<div class="todo-actions" style="margin-top:0.75rem"><button class="accent-btn" data-goto-step="intake">Continue to Intake</button></div>') +
         '</div>' +
@@ -10606,7 +10621,8 @@ function renderGenerateTaskWorkspace() {
     if (hasOutline) {
       renderTemplateOutlinePanel(templateDraft);
     }
-    if (isEditable && !hasHistory) {
+    // guards looking replaces hidden notes — see tests/test_a_saved_task_says_what_was_left_out.py::test_looking_does_not_replace_hidden_notes
+    if (isEditable && !hasHistory && !notesHidden) {
       runGenerateResearch('quick').catch(function(err) {
         addTemplateChatBubble('assistant', 'Research failed: ' + err.message + ' — refresh or try again.');
         generateTaskStatusEl.textContent = err.message;
