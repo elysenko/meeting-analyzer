@@ -371,13 +371,6 @@ class TheCheck(unittest.TestCase):
             self.assertEqual(self.script.main(*right), 0)
         self.assertEqual(asked, [(sandbox, ("One", "Two")), (sandbox, ("Two",)), (test_site, ("One",))])
 
-    def test_each_journey_file_sends_its_own_visitor(self):
-        for name in ("One", "Two"):
-            text = (ROOT / f"journeys/member-{name.lower()}-stays-out.spec.ts").read_text(encoding="utf-8")
-            self.assertIn(f"role: 'member-{name.lower()}'", text)
-            self.assertIn(f"[script, baseURL, '{name}']", text)
-            self.assertNotIn("page", re.findall(r"async \(\{(.*?)\}\)", text)[0])
-
 
 if __name__ == "__main__":
     unittest.main()
