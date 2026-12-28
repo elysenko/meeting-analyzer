@@ -20,6 +20,8 @@ CHANGES = ("POST", "PUT", "PATCH", "DELETE")
 ANN = {"user": {"sub": "ann"}}
 OPEN = {"/health", "/health/live", "/health/ready", "/healthz",
         "/auth/login", "/auth/callback", "/auth/logout", "/auth/user"}
+# FastAPI adds these by itself; they list every address of the app.
+ADDED_BY_FASTAPI = ("/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json")
 
 
 class SessionMiddleware:
@@ -158,6 +160,12 @@ class SignedOut(unittest.TestCase):
         if isinstance(decorator, ast.Call) and decorator.args and isinstance(decorator.args[0], ast.Constant):
             value = decorator.args[0].value
             return value if isinstance(value, str) and value.startswith("/") else None
+
+    def test_the_list_of_addresses_is_for_signed_in_people(self):
+        for path in ADDED_BY_FASTAPI:
+            with self.subTest(path=path):
+                self.assertEqual(self.ask(path), (401, []))
+                self.assertEqual(self.ask(path, session=ANN), (200, [(path, "ann")]))
 
     def test_the_same_holds_under_a_path_prefix(self):
         self.build(prefix="/meeting-analyzer")
