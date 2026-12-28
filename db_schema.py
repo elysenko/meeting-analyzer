@@ -15,9 +15,10 @@ async def init_db(database_url: str) -> asyncpg.Pool:
     """Create connection pool and run schema migrations. Returns the pool."""
     pool = await asyncpg.create_pool(database_url, min_size=1, max_size=5)
     # Both processes start together: the second waits at the lock until the first has finished the upgrade.
-    # The lock has its own transaction, so it ends with this block or with the process, and no table stays locked.
-    async with pool.acquire() as turn, turn.transaction(), pool.acquire() as conn:
-        await turn.execute("SELECT pg_advisory_xact_lock(hashtext('database upgrade'))")
+    # The connection doing the upgrade holds the lock, so the upgrade cannot carry on after the lock is lost.
+    # The pool frees the lock when it takes the connection back, also after an error.
+    async with pool.acquire() as conn:
+        await conn.execute("SELECT pg_advisory_lock(hashtext('database upgrade'))")
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS meetings (
                 id SERIAL PRIMARY KEY,
