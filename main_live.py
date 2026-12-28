@@ -104,6 +104,7 @@ from models import (  # noqa: E402
 
 from core.database import init_db_pool
 from core.required_settings import missing_message, require_settings
+from services.pdf_fast_view import store_fast_view_copy  # noqa: E402
 
 
 async def init_db():
@@ -12405,18 +12406,11 @@ async def _extract_and_store(doc_id: int, workspace_id: int, data: bytes, mime_t
         if is_pdf and not is_image:
             try:
                 lin_data = await asyncio.to_thread(_linearize_pdf_sync, data)
-                if lin_data and len(lin_data) > 0:
-                    # Fetch the object_key stored during upload and replace with linearized copy
-                    async with app.state.db_pool.acquire() as conn:
-                        key_row = await conn.fetchrow("SELECT object_key FROM documents WHERE id = $1", doc_id)
-                    if key_row and key_row["object_key"]:
-                        async with _get_minio_client() as client:
-                            await client.put_object(
-                                Bucket=MINIO_BUCKET, Key=key_row["object_key"],
-                                Body=lin_data, ContentType="application/pdf",
-                            )
-                        logger.info("Linearized uploaded PDF for doc %d (%d → %d bytes)", doc_id, len(data), len(lin_data))
-                        data = lin_data  # use linearized copy for text extraction too
+                if lin_data and lin_data != data:
+                    await store_fast_view_copy(
+                        app.state.db_pool, _get_minio_client, MINIO_BUCKET, doc_id, workspace_id, filename, lin_data,
+                    )
+                    data = lin_data  # use linearized copy for text extraction too
             except Exception as exc:
                 logger.warning("PDF linearization step failed for doc %d: %s", doc_id, exc)
 
