@@ -49,6 +49,13 @@ class PlainTextResponse(Response):
     pass
 
 
+class Config:
+    """Keeps the connection limits the app asks for."""
+
+    def __init__(self, **limits):
+        self.limits = limits
+
+
 def stand_ins():
     def module(name, **values):
         made = types.ModuleType(name)
@@ -57,8 +64,10 @@ def stand_ins():
     exceptions = module("botocore.exceptions", BotoCoreError=BotoCoreError, ClientError=ClientError)
     responses = module("starlette.responses", JSONResponse=JSONResponse, PlainTextResponse=PlainTextResponse,
                        Response=Response)
+    config = module("botocore.config", Config=Config)
     return {
-        "botocore": module("botocore", exceptions=exceptions), "botocore.exceptions": exceptions,
+        "botocore": module("botocore", exceptions=exceptions, config=config),
+        "botocore.exceptions": exceptions, "botocore.config": config,
         "starlette": module("starlette", responses=responses), "starlette.responses": responses,
         "fastapi": module("fastapi", HTTPException=HTTPException, Request=object),
         "fastapi.responses": responses,
