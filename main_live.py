@@ -2264,14 +2264,15 @@ async def _sync_single_drive_file(
                 extracted = await asyncio.get_event_loop().run_in_executor(
                     None, _extract_text_sync, file_bytes, extract_mime, extract_fname,
                 )
-                if extracted:
-                    extracted = extracted.replace("\x00", "")
-                    async with app.state.db_pool.acquire() as conn:
-                        await conn.execute(
-                            "UPDATE documents SET extracted_text = $1, drive_modified_time = $2, file_size = $3 WHERE id = $4",
-                            extracted, modified_dt, len(file_bytes), doc_id,
-                        )
-                    await _replace_document_chunks(doc_id, workspace_id, extracted)
+                # "" means the file was read and has no text; NULL would leave it waiting to be read for ever.
+                extracted = (extracted or "").replace("\x00", "")
+                async with app.state.db_pool.acquire() as conn:
+                    await conn.execute(
+                        "UPDATE documents SET extracted_text = $1, drive_modified_time = $2, file_size = $3 WHERE id = $4",
+                        extracted, modified_dt, len(file_bytes), doc_id,
+                    )
+                await _replace_document_chunks(doc_id, workspace_id, extracted)
+                if extracted.strip():
                     # Auto-analyze for summary
                     try:
                         await _analyze_document_and_store(doc_id, workspace_id, extracted)
@@ -12243,8 +12244,8 @@ async def _extract_and_store(doc_id: int, workspace_id: int, data: bytes, mime_t
         else:
             extracted = await asyncio.to_thread(_extract_text_sync, data, mime_type, filename)
             tables = await asyncio.to_thread(_extract_tables_sync, data, mime_type, filename)
-        if extracted:
-            extracted = extracted.replace("\x00", "")
+        # "" means the file was read and has no text; NULL would leave it waiting to be read for ever.
+        extracted = (extracted or "").replace("\x00", "")
         async with app.state.db_pool.acquire() as conn:
             await conn.execute(
                 "UPDATE documents SET extracted_text = $1, tables_json = $2::jsonb, is_damaged = $4 WHERE id = $3",
