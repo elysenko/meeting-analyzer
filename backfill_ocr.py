@@ -26,11 +26,11 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("backfill")
 
 # ── Config (matches pod env vars) ─────────────────────────────────────────────
-DB_URL = "postgresql://analyzer:analyzer-pass-2026@analyzer-postgres:5432/analyzer"
+DB_URL = os.environ.get("DATABASE_URL") or sys.exit("Missing setting: DATABASE_URL")
 MINIO_ENDPOINT = f"http://{os.getenv('MINIO_ENDPOINT', 'minio.minio.svc.cluster.local:9000')}"
 MINIO_BUCKET   = os.getenv("MINIO_BUCKET", "meeting-analyzer")
-MINIO_ACCESS   = os.getenv("MINIO_ACCESS_KEY", "2MyaV3Y29l7zcIpS")
-MINIO_SECRET   = os.getenv("MINIO_SECRET_KEY", "CxKyR5waqrMqVa5Pb7o/YqwVUAmcTROW0Scpjk5l9Qg=")
+MINIO_ACCESS   = os.environ.get("MINIO_ACCESS_KEY") or sys.exit("Missing setting: MINIO_ACCESS_KEY")
+MINIO_SECRET   = os.environ.get("MINIO_SECRET_KEY") or sys.exit("Missing setting: MINIO_SECRET_KEY")
 
 CHUNK_TARGET  = 1400
 CHUNK_MIN     = 700

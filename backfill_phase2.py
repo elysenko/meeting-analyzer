@@ -3,13 +3,13 @@
 Backfill Phase 2: Re-embed all documents that have text but missing/stale chunks.
 Loads fastembed once and processes all docs — separate from Phase 1 to avoid OOM.
 """
-import asyncio, logging, re, sys
+import asyncio, logging, os, re, sys
 import asyncpg
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s",
                     stream=sys.stdout, force=True)
 log = logging.getLogger("bf2")
 
-DB_URL = "postgresql://analyzer:analyzer-pass-2026@analyzer-postgres:5432/analyzer"
+DB_URL = os.environ.get("DATABASE_URL") or sys.exit("Missing setting: DATABASE_URL")
 CHUNK_TARGET  = 1400
 CHUNK_MIN     = 700
 CHUNK_OVERLAP = 220
