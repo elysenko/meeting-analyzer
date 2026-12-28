@@ -19,7 +19,7 @@ ROOT, ORIGINAL_KEY, ORIGINAL = stand_ins.ROOT, stand_ins.ORIGINAL_KEY, stand_ins
 BROWSER = """
 var __BASE = '/app', currentWorkspaceId = 7, currentDetailDocumentId = 1;
 class Element {
-  constructor() { this.children = []; this.on = {}; this.style = {}; }
+  constructor() { this.children = []; this.on = {}; this.style = {}; this.dataset = {}; }
   addEventListener(name, run) { (this.on[name] = this.on[name] || []).push(run); }
   removeEventListener() {}
   setAttribute() {}
