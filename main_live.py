@@ -106,6 +106,7 @@ from models import (  # noqa: E402
 from core.database import init_db_pool
 from core.required_settings import missing_message, require_settings
 from core.storage_errors import STORAGE_LIMITS, StorageProblem, plain_storage_errors, show_storage_problem
+from services.canvas_documents import CanvasFile, store_canvas_file  # noqa: E402
 from services.pdf_fast_view import save_rotated_copy, store_fast_view_copy  # noqa: E402
 
 
@@ -1848,7 +1849,7 @@ async def drive_import_files(request: Request, workspace_id: int, body: dict):
                 file_bytes = dl_resp.content
 
                 # Store in MinIO and create document record (reuse existing upload pipeline)
-                object_key = f"drive-imports/{workspace_id}/{file_id}/{filename}"
+                object_key = f"drive-imports/{workspace_id}/{file_id}/{uuid.uuid4()}/{filename}"
                 try:
                     async with _get_minio_client() as s3:
                         await s3.put_object(Bucket=MINIO_BUCKET, Key=object_key, Body=file_bytes)
@@ -2755,6 +2756,22 @@ async def workspace_canvas_status(request: Request, workspace_id: int):
     }
 
 
+async def _save_canvas_file(file: CanvasFile, text: str | None = None) -> None:
+    """Store a Canvas file and, if it is new or changed, add its text to search."""
+    doc_id = await store_canvas_file(app.state.db_pool, _get_minio_client, MINIO_BUCKET, file)
+    if doc_id is None:
+        return
+    try:
+        if text is None:
+            text = await asyncio.to_thread(_extract_text_sync, file.content, file.mime_type, file.filename)
+        if text:
+            async with app.state.db_pool.acquire() as conn:
+                await conn.execute("UPDATE documents SET extracted_text = $1 WHERE id = $2", text, doc_id)
+            await _replace_document_chunks(doc_id, file.workspace_id, text)
+    except Exception as exc:
+        logger.warning("Failed to read text from Canvas file %s: %s", file.filename, exc)
+
+
 async def _sync_workspace_canvas(workspace_id: int, user_id: str) -> dict:
     """Sync a workspace with its linked Canvas course.
 
@@ -2874,55 +2891,15 @@ async def _sync_workspace_canvas(workspace_id: int, user_id: str) -> dict:
                 logger.warning("Failed to download Canvas file %s: %s", filename, exc)
                 continue
 
-            # Upload to MinIO
-            object_key = f"canvas/{workspace_id}/{file_id}/{filename}"
+            mod_dt = date_parser.parse(modified_at) if isinstance(modified_at, str) else modified_at
             try:
-                from aiobotocore.session import get_session
-                session = get_session()
-                require_settings("Document storage is off for now.", MINIO_ACCESS_KEY=MINIO_ACCESS_KEY, MINIO_SECRET_KEY=MINIO_SECRET_KEY)
-                async with session.create_client(
-                    "s3",
-                    endpoint_url=f"http://{MINIO_ENDPOINT}",
-                    aws_access_key_id=MINIO_ACCESS_KEY,
-                    aws_secret_access_key=MINIO_SECRET_KEY,
-                ) as s3:
-                    await s3.put_object(Bucket=MINIO_BUCKET, Key=object_key, Body=content)
-            except Exception as exc:
-                logger.warning("Failed to upload Canvas file to MinIO: %s", exc)
+                await _save_canvas_file(
+                    CanvasFile(workspace_id, file_id, filename, mime_type, content, mod_dt)
+                )
+            except HTTPException as problem:
+                logger.warning("Failed to store Canvas file %s: %s", filename, problem.detail)
+                errors.append(f"{filename}: {problem.detail}")
                 continue
-
-            # Insert/update document record
-            async with app.state.db_pool.acquire() as conn:
-                mod_dt = date_parser.parse(modified_at) if isinstance(modified_at, str) else modified_at
-                if existing:
-                    await conn.execute(
-                        """UPDATE documents
-                           SET filename = $1, file_size = $2, mime_type = $3, canvas_modified_at = $4, uploaded_at = NOW()
-                           WHERE id = $5""",
-                        filename, size, mime_type, mod_dt, existing["id"],
-                    )
-                    doc_id = existing["id"]
-                else:
-                    doc_id = await conn.fetchval(
-                        """INSERT INTO documents (workspace_id, filename, object_key, file_size, mime_type, canvas_file_id, canvas_modified_at)
-                           VALUES ($1, $2, $3, $4, $5, $6, $7)
-                           RETURNING id""",
-                        workspace_id, filename, object_key, size, mime_type, file_id, mod_dt,
-                    )
-
-            # Extract text and create chunks for vectorization (background task would be better)
-            try:
-                extracted_text = await _extract_document_text(object_key, mime_type, content)
-                if extracted_text:
-                    async with app.state.db_pool.acquire() as conn:
-                        await conn.execute(
-                            "UPDATE documents SET extracted_text = $1 WHERE id = $2",
-                            extracted_text, doc_id,
-                        )
-                    # Create chunks for RAG
-                    await _create_document_chunks(doc_id, workspace_id, extracted_text)
-            except Exception as exc:
-                logger.warning("Failed to extract text from Canvas file %s: %s", filename, exc)
 
             synced["files"] += 1
     except Exception as exc:
@@ -2940,41 +2917,10 @@ async def _sync_workspace_canvas(workspace_id: int, user_id: str) -> dict:
 
             if syllabus_text:
                 syllabus_filename = f"{ws['canvas_course_name'] or 'Course'} - Syllabus.html"
-                syllabus_key = f"canvas/{workspace_id}/syllabus.html"
-
-                # Upload syllabus HTML to MinIO
-                from aiobotocore.session import get_session
-                session = get_session()
-                require_settings("Document storage is off for now.", MINIO_ACCESS_KEY=MINIO_ACCESS_KEY, MINIO_SECRET_KEY=MINIO_SECRET_KEY)
-                async with session.create_client(
-                    "s3",
-                    endpoint_url=f"http://{MINIO_ENDPOINT}",
-                    aws_access_key_id=MINIO_ACCESS_KEY,
-                    aws_secret_access_key=MINIO_SECRET_KEY,
-                ) as s3:
-                    await s3.put_object(Bucket=MINIO_BUCKET, Key=syllabus_key, Body=syllabus_body.encode())
-
-                async with app.state.db_pool.acquire() as conn:
-                    existing = await conn.fetchrow(
-                        "SELECT id FROM documents WHERE workspace_id = $1 AND canvas_file_id = 'syllabus'",
-                        workspace_id,
-                    )
-                    if existing:
-                        await conn.execute(
-                            """UPDATE documents SET filename = $1, extracted_text = $2, uploaded_at = NOW() WHERE id = $3""",
-                            syllabus_filename, syllabus_text, existing["id"],
-                        )
-                        doc_id = existing["id"]
-                    else:
-                        doc_id = await conn.fetchval(
-                            """INSERT INTO documents (workspace_id, filename, object_key, file_size, mime_type, canvas_file_id, extracted_text)
-                               VALUES ($1, $2, $3, $4, 'text/html', 'syllabus', $5)
-                               RETURNING id""",
-                            workspace_id, syllabus_filename, syllabus_key, len(syllabus_body), syllabus_text,
-                        )
-
-                # Create chunks for RAG
-                await _create_document_chunks(doc_id, workspace_id, syllabus_text)
+                await _save_canvas_file(
+                    CanvasFile(workspace_id, "syllabus", syllabus_filename, "text/html", syllabus_body.encode()),
+                    text=syllabus_text,
+                )
                 synced["syllabus"] = True
     except Exception as exc:
         logger.error("Failed to sync Canvas syllabus: %s", exc)
