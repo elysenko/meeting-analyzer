@@ -670,7 +670,7 @@
     background: rgba(0,0,0,0.75); border: 1px solid rgba(255,255,255,0.25);
     border-radius: 8px; padding: 0.4rem 0.65rem;
   }
-  #docFsRotateBar label { color: rgba(255,255,255,0.75); font-size: 0.82rem; white-space: nowrap; }
+  #docFsRotateBar label { color: rgba(255,255,255,0.75); font-size: 0.82rem; max-width: 60vw; }
   #docFsRotatePageInput {
     width: 3.5rem; background: rgba(255,255,255,0.12); color: #fff;
     border: 1px solid rgba(255,255,255,0.3); border-radius: 5px;
@@ -12273,7 +12273,13 @@ function expandDocPreview() {
           { method: 'POST', headers: {'Content-Type': 'application/json'},
             body: JSON.stringify(body) }
         );
+        if (resp.status === 422) {
+          rotateLbl.textContent = (await resp.json()).detail;
+          rotateBtn.textContent = '⟳ Rotate 90°';
+          return;
+        }
         if (!resp.ok) throw new Error('Rotate failed');
+        rotateLbl.textContent = 'Page';
         iframe.src = newFrame.src = pdfViewUrl(await resp.json());
         rotateBtn.textContent = '⟳ Rotate 90°';
       } catch (e) {
@@ -12371,6 +12377,10 @@ async function showDocumentPreview(docId) {
   let html = '';
   /* Document preview */
   html += '<div class="result-section"><div class="label">Preview <span class="label-line"></span><button class="doc-fs-btn" onclick="expandDocPreview()" title="Full screen">&#x26F6; Full screen</button></div>';
+  if (doc.is_damaged) {
+    html += '<div class="status-strip" id="docDamagedNote">This PDF looks damaged, cut off or locked, so parts of it may be missing.' +
+      (doc.has_preview ? '' : ' It is shown exactly as it was uploaded.') + '</div>';
+  }
   html += '<div id="docPreviewMedia">' + getDocumentPreviewHtml(doc) + '</div>';
   html += '</div>';
   html += '<div class="result-section"><div class="label">Executive Summary <span class="label-line"></span></div>';

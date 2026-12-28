@@ -109,6 +109,9 @@ from core.storage_errors import STORAGE_LIMITS, StorageProblem, plain_storage_er
 from services.canvas_documents import CanvasFile, store_canvas_file  # noqa: E402
 from services.people import find_person_by_email  # noqa: E402
 from services.pdf_fast_view import save_rotated_copy, store_fast_view_copy  # noqa: E402
+from services.pdf_rebuild import ROTATE_REFUSED, DamagedPdf, linearize_or_keep_sync  # noqa: E402
+from services.pdf_rebuild import linearize_pdf_sync as _linearize_pdf_sync  # noqa: E402
+from services.pdf_rebuild import rotate_pdf_pages_sync as _rotate_pdf_pages_sync  # noqa: E402
 from services.upload_jobs import holding, one_process_at_a_time, pick_up_abandoned  # noqa: E402
 
 
@@ -9617,7 +9620,7 @@ async def _run_office_ocr_backfill() -> None:
                 raw_pdf = await asyncio.to_thread(_convert_to_pdf_sync, data, row["filename"])
                 if raw_pdf:
                     preview_pdf_bytes = raw_pdf
-                    lin_pdf = await asyncio.to_thread(_linearize_pdf_sync, raw_pdf)
+                    lin_pdf = await asyncio.to_thread(linearize_or_keep_sync, raw_pdf)
                     pdf_key = (
                         f"workspaces/{row['workspace_id']}/previews/"
                         f"{uuid.uuid4()}_{os.path.splitext(row['filename'])[0]}.pdf"
@@ -12154,75 +12157,6 @@ _OFFICE_MIMES = {
 }
 
 
-def _linearize_pdf_sync(data: bytes) -> bytes:
-    """Return a linearized (Fast Web View) copy of a PDF.
-
-    Linearization restructures the PDF so the first page's objects appear at
-    the start of the file.  This allows the browser's native PDF viewer to
-    display page 1 immediately without downloading the whole file first, and
-    makes subsequent page navigation via HTTP range requests much faster.
-    Falls back to the original bytes if pikepdf is unavailable or fails.
-    """
-    try:
-        import io
-        import pikepdf
-        with pikepdf.open(io.BytesIO(data)) as pdf:
-            # Bake any existing /Rotate flags into content so all viewers render correctly
-            for page in pdf.pages:
-                rotate = int(page.get("/Rotate", 0)) % 360
-                if rotate != 0:
-                    page.rotate(rotate, relative=False)
-            out = io.BytesIO()
-            pdf.save(out, linearize=True)
-            result = out.getvalue()
-        return result if result else data
-    except Exception as exc:
-        logger.warning("PDF linearization skipped: %s", exc)
-        return data
-
-
-def _rotate_pdf_pages_sync(
-    data: bytes,
-    degrees: int,
-    landscape_only: bool = True,
-    page_indices: list[int] | None = None,
-) -> bytes:
-    """Rotate pages in a PDF and return re-linearized bytes.
-
-    degrees       -- clockwise rotation to apply (90, 180, or 270)
-    landscape_only -- when True only rotate pages whose visual width > height
-    page_indices  -- 0-based list of pages to consider; None means all pages
-    """
-    try:
-        import io as _io
-        import pikepdf
-        with pikepdf.open(_io.BytesIO(data)) as pdf:
-            n = len(pdf.pages)
-            targets = page_indices if page_indices is not None else list(range(n))
-            for i in targets:
-                if i < 0 or i >= n:
-                    continue
-                page = pdf.pages[i]
-                if landscape_only:
-                    mb = page.MediaBox
-                    w = float(mb[2]) - float(mb[0])
-                    h = float(mb[3]) - float(mb[1])
-                    # Account for any existing /Rotate flag
-                    existing = int(page.get("/Rotate", 0)) % 360
-                    if existing in (90, 270):
-                        w, h = h, w
-                    if w <= h:
-                        continue  # portrait — skip
-                page.rotate(degrees, relative=True)
-            out = _io.BytesIO()
-            pdf.save(out, linearize=True)
-            result = out.getvalue()
-        return result if result else data
-    except Exception as exc:
-        logger.warning("PDF rotation failed: %s", exc)
-        return data
-
-
 def _convert_to_pdf_sync(data: bytes, filename: str) -> bytes | None:
     """Convert an Office document to PDF using LibreOffice. Returns PDF bytes or None."""
     import subprocess
@@ -12256,6 +12190,7 @@ def _convert_to_pdf_sync(data: bytes, filename: str) -> bytes | None:
 
 async def _extract_and_store(doc_id: int, workspace_id: int, data: bytes, mime_type: str, filename: str):
     """Background task: extract text and update documents row."""
+    is_damaged = False
     try:
         is_image = mime_type and mime_type.startswith("image/")
         is_pdf = (mime_type or "").lower() == "application/pdf" or filename.lower().endswith(".pdf")
@@ -12264,11 +12199,14 @@ async def _extract_and_store(doc_id: int, workspace_id: int, data: bytes, mime_t
         if is_pdf and not is_image:
             try:
                 lin_data = await asyncio.to_thread(_linearize_pdf_sync, data)
-                if lin_data and lin_data != data:
+                if lin_data != data:
                     await store_fast_view_copy(
                         app.state.db_pool, _get_minio_client, MINIO_BUCKET, doc_id, workspace_id, filename, lin_data,
                     )
                     data = lin_data  # use linearized copy for text extraction too
+            except DamagedPdf as exc:
+                is_damaged = True
+                logger.warning("Doc %d looks damaged and is shown as uploaded: %s", doc_id, exc)
             except Exception as exc:
                 logger.warning("PDF linearization step failed for doc %d: %s", doc_id, exc)
 
@@ -12280,7 +12218,7 @@ async def _extract_and_store(doc_id: int, workspace_id: int, data: bytes, mime_t
                 raw_pdf = await asyncio.to_thread(_convert_to_pdf_sync, data, filename)
                 if raw_pdf:
                     preview_pdf_bytes = raw_pdf  # pass to PPTX OCR below (pre-linearization)
-                    lin_pdf = await asyncio.to_thread(_linearize_pdf_sync, raw_pdf)
+                    lin_pdf = await asyncio.to_thread(linearize_or_keep_sync, raw_pdf)
                     pdf_key = f"workspaces/{workspace_id}/previews/{uuid.uuid4()}_{os.path.splitext(filename)[0]}.pdf"
                     async with _get_minio_client() as client:
                         await client.put_object(
@@ -12309,10 +12247,11 @@ async def _extract_and_store(doc_id: int, workspace_id: int, data: bytes, mime_t
             extracted = extracted.replace("\x00", "")
         async with app.state.db_pool.acquire() as conn:
             await conn.execute(
-                "UPDATE documents SET extracted_text = $1, tables_json = $2::jsonb WHERE id = $3",
+                "UPDATE documents SET extracted_text = $1, tables_json = $2::jsonb, is_damaged = $4 WHERE id = $3",
                 extracted,
                 json.dumps(tables),
                 doc_id,
+                is_damaged,
             )
         await _replace_document_chunks(doc_id, workspace_id, extracted)
         logger.info("Text extraction complete for doc %d: %s chars", doc_id, len(extracted) if extracted else 0)
@@ -12467,7 +12406,7 @@ async def get_document_detail(request: Request, workspace_id: int, doc_id: int):
         row = await conn.fetchrow(
             """SELECT id, filename, file_size, mime_type, uploaded_at, extracted_text,
                       executive_summary, key_takeaways, analyzed_at, analysis_provider, analysis_model,
-                      tables_json, object_key, preview_pdf_key
+                      tables_json, object_key, preview_pdf_key, is_damaged
                FROM documents
                WHERE id = $1 AND workspace_id = $2""",
             doc_id,
@@ -12733,9 +12672,13 @@ async def rotate_document_pages(request: Request, workspace_id: int, doc_id: int
     async with _get_minio_client() as client:
         resp = await client.get_object(Bucket=MINIO_BUCKET, Key=source_key)
         data = await resp["Body"].read()
-    rotated = await asyncio.to_thread(
-        _rotate_pdf_pages_sync, data, body.degrees, body.landscape_only, body.page_indices
-    )
+    try:
+        rotated = await asyncio.to_thread(
+            _rotate_pdf_pages_sync, data, body.degrees, body.landscape_only, body.page_indices
+        )
+    except DamagedPdf as exc:
+        logger.warning("Pages of doc %d not turned: %s", doc_id, exc)
+        raise HTTPException(status_code=422, detail=ROTATE_REFUSED) from exc
     await save_rotated_copy(app.state.db_pool, _get_minio_client, MINIO_BUCKET, row, rotated)
     return await get_document_detail(request, workspace_id, doc_id)
 
