@@ -6822,30 +6822,30 @@ async function openWorkspace(id, name, isShared) {
   chatInputEl.value = '';
   currentResearchId = null;
   resetTodoComposer();
-  let researchModelLoadError = '';
-  try {
-    const loadResults = await Promise.allSettled([
-      loadWorkspaceLLMPreferences(),
-      loadGlobalLLMDefaults(),
-      loadRuntimeAssignments(),
-      loadSkillCatalog()
-    ]);
-    const firstFailure = loadResults.find(function(item) { return item.status === 'rejected'; });
-    if (firstFailure && firstFailure.reason) researchModelLoadError = firstFailure.reason.message || String(firstFailure.reason);
-  } catch (err) {
-    researchModelLoadError = err.message;
-  }
   restoreResearchDraft();
   updateChatSkillHint();
-  if (researchModelLoadError) {
-    setResearchInputStatus('Model configuration could not be loaded: ' + researchModelLoadError);
-  }
   restoreGenerateDraftForm();
   renderRecUploadSurface();
   renderGlobalActivityBar();
   _syncUrlState(true);
   /* Auto-sync Drive folder if linked */
   triggerDriveSync(id);
+  // Not awaited: the AI service can take 30 seconds to answer, and the workspace opens without it.
+  loadModelSettings(id);
+}
+
+/** Fill in the model names when they arrive, or say why they did not. */
+async function loadModelSettings(workspaceId) {
+  const results = await Promise.allSettled([
+    loadWorkspaceLLMPreferences(),
+    loadGlobalLLMDefaults(),
+    loadRuntimeAssignments(),
+    loadSkillCatalog()
+  ]);
+  if (currentWorkspaceId !== workspaceId) return;
+  updateTaskHints();
+  const failure = results.find(function(result) { return result.status === 'rejected'; });
+  if (failure) setResearchInputStatus('Model configuration could not be loaded: ' + (failure.reason.message || failure.reason));
 }
 
 async function triggerDriveSync(workspaceId) {
@@ -15509,7 +15509,7 @@ async function loadDocuments() {
             ? '<span class="doc-status-extracted">extracted</span>'
             : (d.is_image
               ? '<span class="doc-status-asset">asset</span>'
-              : '<span class="doc-status-stored">stored</span>'));
+              : '<span class="doc-status-stored">no text</span>'));
         const summaryStatus = d.has_summary
           ? '<span class="doc-status-extracted">ready</span>'
           : (d.pending

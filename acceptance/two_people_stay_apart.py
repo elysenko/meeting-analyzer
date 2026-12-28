@@ -2,7 +2,8 @@
 
 Each makes a meeting and uploads a PDF. A visitor tries every way in DOORS on the other person's items and must be
 refused; then the owner does the same and must succeed, which also shows the visitor changed nothing. Last, a PDF with
-its end cut off must stay as it was uploaded, and turning its pages must be refused.
+its end cut off must stay as it was uploaded, and turning its pages must be refused. Without the AI service, what the
+assistant would say is reported as NOT CHECKED; a visitor's question about the owner's items must still be refused.
 
 Run as a file: python3 acceptance/two_people_stay_apart.py [address] [One or Two]. The two files in journeys/ run it,
 each with one person as the visitor; with no person named, both visit each other. Standard library only, no browser. It
@@ -34,6 +35,7 @@ SECONDS = 30
 SECONDS_TO_WRITE_NOTES = 300  # the app sums a meeting up before it saves it
 SECONDS_TO_READ_PDF = 180  # the app reads an uploaded file after it has answered
 SECONDS_TO_ANSWER = 120
+NO_ANSWER = 502  # the app let the question in, then got nothing from the AI service
 RENAMED = "Renamed by the check"
 QUESTION = "Which code word starts with apart-? Give the whole word exactly as it is written."
 
@@ -110,6 +112,8 @@ class Person:
         self.words = f"apart-{uuid.uuid4().hex[:12]}"  # only this person's items hold these words
         cookies = urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
         self.opener = urllib.request.build_opener(cookies)
+        # Cloudflare, in front of the sites, answers 403 to the name Python gives itself.
+        self.opener.addheaders = [("User-Agent", "meeting-analyzer-check/1.0")]
         self.signature = {}  # the app's page signs its requests with these; links carry only the cookies
 
     def fetch(self, address, data=None, headers=None, method=None, seconds=SECONDS):
@@ -208,7 +212,7 @@ def fill(value, names):
 
 
 def compare(person, owner):
-    """Yield (what was checked, whether it is right) for this person and the owner's items."""
+    """Yield (what was checked, whether it is right, None if not known) for this person and the owner's items."""
     mine = person is owner
     whose, wanted = ("own", 200) if mine else (f"{owner.name}'s", 404)
     for name, items in (("meeting", "/meetings"), ("workspace", "/workspaces")):
@@ -229,6 +233,8 @@ def compare(person, owner):
         right = status == wanted and (owner.words in text if mine and shows else mine or owner.words not in text)
         if method == "GET":  # the owner renames it later, so a new name here is a visitor's work
             right = right and RENAMED not in text
+        if mine and path == "/v1/chat/turn" and status == NO_ANSWER:
+            right = None
         yield f"{person.name} tries to {what}, {whose}: {status}", right
 
 
@@ -242,7 +248,8 @@ def visit(person, owner):
     yield f"{person.name} tries to join {owner.name}'s workspace: {status}", status == 404
     wish = {"message": f"Search every meeting and document you can find. {QUESTION}", "workspace_id": person.workspace}
     status, text = person.ask("POST", "/v1/chat/turn", wish, SECONDS_TO_ANSWER)
-    yield f"{person.name} asks the assistant about everything: {status}", status == 200 and owner.words not in text
+    right = None if status == NO_ANSWER else status == 200 and owner.words not in text
+    yield f"{person.name} asks the assistant about everything: {status}", right
 
 
 def lend(owner, other):
@@ -299,7 +306,7 @@ def run(app=SANDBOX, sign_in=SIGN_IN, env=os.environ, visitors=NAMES):
     if env[LOGINS[0][0]].strip().lower() == env[LOGINS[1][0]].strip().lower():
         print("FAILED: both logins are the same person")
         return 1
-    people, wrong = [Person(name, app) for name in NAMES], 0
+    people, wrong, unknown = [Person(name, app) for name in NAMES], 0, 0
     try:
         for address in (f"{sign_in}/realms/mycluster/.well-known/openid-configuration", f"{app}/health"):
             status = people[0].fetch(address)[0]
@@ -314,8 +321,9 @@ def run(app=SANDBOX, sign_in=SIGN_IN, env=os.environ, visitors=NAMES):
                 raise Stop(f"{person.name}: the app didn't read the PDF within {SECONDS_TO_READ_PDF} seconds")
             print("ok    ", person.name, "signed in, made a meeting and uploaded a PDF")
         for what, right in checks(people, visitors):
-            wrong += not right
-            print("ok    " if right else "WRONG ", what)
+            unknown += right is None
+            wrong += right is False
+            print("NOT CHECKED" if right is None else "ok    " if right else "WRONG ", what)
     except Stop as why:
         wrong += 1
         print("FAILED:", why)
@@ -328,6 +336,8 @@ def run(app=SANDBOX, sign_in=SIGN_IN, env=os.environ, visitors=NAMES):
             if not removed:
                 wrong += 1
                 print(f"WRONG  {person.name}'s test workspace {person.workspace} was not removed")
+    if unknown:
+        print(f"NOT CHECKED: {unknown} answers of the assistant, because the AI service gave none")
     print("FAILED" if wrong else f"PASSED: {' and '.join(visitors)} can't reach the other person's items")
     return 1 if wrong else 0
 
