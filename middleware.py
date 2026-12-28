@@ -57,7 +57,7 @@ def _sign_user_id(user_id: str) -> str:
 # ---------------------------------------------------------------------------
 
 # Open to everyone. The page itself ("/") sends a signed-out person to the sign-in page.
-AUTH_EXEMPT_PREFIXES = ("/health", "/auth/", "/docs", "/openapi.json")
+AUTH_EXEMPT_PREFIXES = ("/health", "/auth/")
 
 
 def _verified_user_id(user_id: str, signature: str) -> str | None:
