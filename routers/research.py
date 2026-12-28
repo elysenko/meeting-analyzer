@@ -118,7 +118,7 @@ async def refine_research_question(request: Request, workspace_id: int, body: Re
         try:
             async with pool.acquire() as conn:
                 doc_rows = await conn.fetch(
-                    "SELECT id, filename, executive_summary FROM documents WHERE workspace_id = $1 AND id = ANY($2::int[])",
+                    "SELECT id, filename, executive_summary FROM documents WHERE workspace_id = $1 AND id = ANY($2::int[]) AND NOT is_earlier_version",
                     workspace_id, [int(d) for d in body.document_ids],
                 )
             for row in doc_rows:

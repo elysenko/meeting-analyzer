@@ -691,7 +691,7 @@ async def build_chat_system_prompt(
     if include_document_ids:
         async with pool.acquire() as conn:
             doc_rows = await conn.fetch(
-                "SELECT id, filename, executive_summary FROM documents WHERE id = ANY($1::int[])",
+                "SELECT id, filename, executive_summary FROM documents WHERE id = ANY($1::int[]) AND NOT is_earlier_version",
                 include_document_ids,
             )
         for dr in doc_rows:
