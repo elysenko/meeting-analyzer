@@ -2,11 +2,15 @@
 import logging
 from contextlib import asynccontextmanager
 
+from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import HTTPException
 from starlette.responses import JSONResponse, PlainTextResponse
 
 logger = logging.getLogger("meeting-analyzer")
+
+# Give up in seconds when storage never answers. Reads keep the normal limit so large files still arrive.
+STORAGE_LIMITS = Config(connect_timeout=3, retries={"total_max_attempts": 3})
 
 
 class StorageProblem(HTTPException):
