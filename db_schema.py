@@ -1,14 +1,23 @@
 """Database initialization and schema management for the Meeting Analyzer."""
+import json
 import logging
+from datetime import datetime, timezone
+from typing import Any
 
 import asyncpg
+
+from config import LEGACY_CHAT_SESSION_TITLE
+from services.utils import _json_default, _json_dict, _json_list
 
 logger = logging.getLogger("meeting-analyzer")
 
 async def init_db(database_url: str) -> asyncpg.Pool:
     """Create connection pool and run schema migrations. Returns the pool."""
     pool = await asyncpg.create_pool(database_url, min_size=1, max_size=5)
-    async with pool.acquire() as conn:
+    # Both processes start together: the second waits at the lock until the first has finished the upgrade.
+    # The lock has its own transaction, so it ends with this block or with the process, and no table stays locked.
+    async with pool.acquire() as turn, turn.transaction(), pool.acquire() as conn:
+        await turn.execute("SELECT pg_advisory_xact_lock(hashtext('database upgrade'))")
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS meetings (
                 id SERIAL PRIMARY KEY,
@@ -425,91 +434,92 @@ async def init_db(database_url: str) -> asyncpg.Pool:
             CREATE INDEX IF NOT EXISTS idx_generate_task_runs_research
             ON generate_task_runs(grounding_research_id)
         """)
-        task_rows = await conn.fetch(
-            """
-            SELECT *
-            FROM generate_task_sessions
-            ORDER BY id
-            """
-        )
-        for task_row in task_rows:
-            task_data = dict(task_row)
-            active_run_id = task_data["active_run_id"]
-            existing_run_id = await conn.fetchval(
-                "SELECT id FROM generate_task_runs WHERE task_id = $1 ORDER BY run_number DESC, id DESC LIMIT 1",
-                task_data["id"],
+        async with conn.transaction():
+            task_rows = await conn.fetch(
+                """
+                SELECT *
+                FROM generate_task_sessions
+                ORDER BY id
+                """
             )
-            if not existing_run_id:
-                answers = _json_dict(task_data.get("answers"))
-                updated_marker = task_data["updated_at"] or task_data["created_at"] or datetime.now(timezone.utc)
-                answer_meta: dict[str, Any] = {}
-                for key, value in answers.items():
-                    text = str(value or "").strip()
-                    if not text:
-                        continue
-                    answer_meta[str(key)] = {
-                        "source": "manual",
-                        "updated_at": updated_marker.isoformat(),
-                    }
+            for task_row in task_rows:
+                task_data = dict(task_row)
+                active_run_id = task_data["active_run_id"]
                 existing_run_id = await conn.fetchval(
-                    """
-                    INSERT INTO generate_task_runs (
-                        task_id, run_number, title, artifact_template, output_type,
-                        website_url, branding, selected_meeting_ids, selected_document_ids,
-                        selected_research_ids, selected_todo_ids, selected_todo_people,
-                        related_research_ids, grounding_research_id, question_plan, grounding_pack, template_draft,
-                        answers, answer_evidence, question_research, answer_meta,
-                        prompt, current_step, latest_document_id, status,
-                        created_at, updated_at
-                    )
-                    VALUES (
-                        $1, 1, $2, $3, $4,
-                        $5, $6::jsonb, $7::jsonb, $8::jsonb,
-                        $9::jsonb, $10::jsonb, $11::jsonb,
-                        $12::jsonb, $13, $14::jsonb, $15::jsonb, $16::jsonb,
-                        $17::jsonb, $18::jsonb, $19::jsonb, $20::jsonb,
-                        $21, $22, $23, $24,
-                        $25, $26
-                    )
-                    RETURNING id
-                    """,
-                    task_data["id"],
-                    task_data["title"],
-                    task_data["artifact_template"],
-                    task_data["output_type"],
-                    task_data["website_url"],
-                    json.dumps(_json_dict(task_data.get("branding")), default=_json_default),
-                    json.dumps(_json_list(task_data.get("selected_meeting_ids")), default=_json_default),
-                    json.dumps(_json_list(task_data.get("selected_document_ids")), default=_json_default),
-                    json.dumps(_json_list(task_data.get("selected_research_ids")), default=_json_default),
-                    json.dumps(_json_list(task_data.get("selected_todo_ids")), default=_json_default),
-                    json.dumps(_json_list(task_data.get("selected_todo_people")), default=_json_default),
-                    json.dumps(_json_list(task_data.get("related_research_ids")), default=_json_default),
-                    task_data["linked_research_id"],
-                    json.dumps(_json_list(task_data.get("question_plan")), default=_json_default),
-                    json.dumps(_json_dict(task_data.get("grounding_pack")), default=_json_default),
-                    json.dumps(_json_dict(task_data.get("template_draft")), default=_json_default),
-                    json.dumps(answers, default=_json_default),
-                    json.dumps(_json_dict(task_data.get("answer_evidence")), default=_json_default),
-                    json.dumps(_json_dict(task_data.get("question_research")), default=_json_default),
-                    json.dumps(answer_meta, default=_json_default),
-                    task_data["prompt"],
-                    task_data["current_step"],
-                    task_data["latest_document_id"],
-                    task_data["status"],
-                    task_data["created_at"] or datetime.now(timezone.utc),
-                    updated_marker,
-                )
-            if not active_run_id and existing_run_id:
-                await conn.execute(
-                    """
-                    UPDATE generate_task_sessions
-                    SET active_run_id = $1
-                    WHERE id = $2
-                    """,
-                    existing_run_id,
+                    "SELECT id FROM generate_task_runs WHERE task_id = $1 ORDER BY run_number DESC, id DESC LIMIT 1",
                     task_data["id"],
                 )
+                if not existing_run_id:
+                    answers = _json_dict(task_data.get("answers"))
+                    updated_marker = task_data["updated_at"] or task_data["created_at"] or datetime.now(timezone.utc)
+                    answer_meta: dict[str, Any] = {}
+                    for key, value in answers.items():
+                        text = str(value or "").strip()
+                        if not text:
+                            continue
+                        answer_meta[str(key)] = {
+                            "source": "manual",
+                            "updated_at": updated_marker.isoformat(),
+                        }
+                    existing_run_id = await conn.fetchval(
+                        """
+                        INSERT INTO generate_task_runs (
+                            task_id, run_number, title, artifact_template, output_type,
+                            website_url, branding, selected_meeting_ids, selected_document_ids,
+                            selected_research_ids, selected_todo_ids, selected_todo_people,
+                            related_research_ids, grounding_research_id, question_plan, grounding_pack, template_draft,
+                            answers, answer_evidence, question_research, answer_meta,
+                            prompt, current_step, latest_document_id, status,
+                            created_at, updated_at
+                        )
+                        VALUES (
+                            $1, 1, $2, $3, $4,
+                            $5, $6::jsonb, $7::jsonb, $8::jsonb,
+                            $9::jsonb, $10::jsonb, $11::jsonb,
+                            $12::jsonb, $13, $14::jsonb, $15::jsonb, $16::jsonb,
+                            $17::jsonb, $18::jsonb, $19::jsonb, $20::jsonb,
+                            $21, $22, $23, $24,
+                            $25, $26
+                        )
+                        RETURNING id
+                        """,
+                        task_data["id"],
+                        task_data["title"],
+                        task_data["artifact_template"],
+                        task_data["output_type"],
+                        task_data["website_url"],
+                        json.dumps(_json_dict(task_data.get("branding")), default=_json_default),
+                        json.dumps(_json_list(task_data.get("selected_meeting_ids")), default=_json_default),
+                        json.dumps(_json_list(task_data.get("selected_document_ids")), default=_json_default),
+                        json.dumps(_json_list(task_data.get("selected_research_ids")), default=_json_default),
+                        json.dumps(_json_list(task_data.get("selected_todo_ids")), default=_json_default),
+                        json.dumps(_json_list(task_data.get("selected_todo_people")), default=_json_default),
+                        json.dumps(_json_list(task_data.get("related_research_ids")), default=_json_default),
+                        task_data["linked_research_id"],
+                        json.dumps(_json_list(task_data.get("question_plan")), default=_json_default),
+                        json.dumps(_json_dict(task_data.get("grounding_pack")), default=_json_default),
+                        json.dumps(_json_dict(task_data.get("template_draft")), default=_json_default),
+                        json.dumps(answers, default=_json_default),
+                        json.dumps(_json_dict(task_data.get("answer_evidence")), default=_json_default),
+                        json.dumps(_json_dict(task_data.get("question_research")), default=_json_default),
+                        json.dumps(answer_meta, default=_json_default),
+                        task_data["prompt"],
+                        task_data["current_step"],
+                        task_data["latest_document_id"],
+                        task_data["status"],
+                        task_data["created_at"] or datetime.now(timezone.utc),
+                        updated_marker,
+                    )
+                if not active_run_id and existing_run_id:
+                    await conn.execute(
+                        """
+                        UPDATE generate_task_sessions
+                        SET active_run_id = $1
+                        WHERE id = $2
+                        """,
+                        existing_run_id,
+                        task_data["id"],
+                    )
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS workspace_chat_sessions (
                 id SERIAL PRIMARY KEY,
@@ -783,37 +793,38 @@ async def init_db(database_url: str) -> asyncpg.Pool:
             await conn.execute(
                 "ALTER TABLE upload_jobs ALTER COLUMN user_id TYPE TEXT USING user_id::TEXT"
             )
-        legacy_chat_workspaces = await conn.fetch(
-            """
-            SELECT workspace_id, MIN(created_at) AS first_message_at, MAX(created_at) AS last_message_at
-            FROM workspace_chat_messages
-            WHERE chat_session_id IS NULL
-            GROUP BY workspace_id
-            """
-        )
-        for legacy_row in legacy_chat_workspaces:
-            workspace_id = legacy_row["workspace_id"]
-            first_message_at = legacy_row["first_message_at"] or datetime.now(timezone.utc)
-            last_message_at = legacy_row["last_message_at"] or first_message_at
-            session_row = await conn.fetchrow(
+        async with conn.transaction():
+            legacy_chat_workspaces = await conn.fetch(
                 """
-                INSERT INTO workspace_chat_sessions (workspace_id, title, created_at, updated_at)
-                VALUES ($1, $2, $3, $4)
-                RETURNING id
-                """,
-                workspace_id,
-                LEGACY_CHAT_SESSION_TITLE,
-                first_message_at,
-                last_message_at,
-            )
-            await conn.execute(
+                SELECT workspace_id, MIN(created_at) AS first_message_at, MAX(created_at) AS last_message_at
+                FROM workspace_chat_messages
+                WHERE chat_session_id IS NULL
+                GROUP BY workspace_id
                 """
-                UPDATE workspace_chat_messages
-                SET chat_session_id = $1
-                WHERE workspace_id = $2 AND chat_session_id IS NULL
-                """,
-                session_row["id"],
-                workspace_id,
             )
+            for legacy_row in legacy_chat_workspaces:
+                workspace_id = legacy_row["workspace_id"]
+                first_message_at = legacy_row["first_message_at"] or datetime.now(timezone.utc)
+                last_message_at = legacy_row["last_message_at"] or first_message_at
+                session_row = await conn.fetchrow(
+                    """
+                    INSERT INTO workspace_chat_sessions (workspace_id, title, created_at, updated_at)
+                    VALUES ($1, $2, $3, $4)
+                    RETURNING id
+                    """,
+                    workspace_id,
+                    LEGACY_CHAT_SESSION_TITLE,
+                    first_message_at,
+                    last_message_at,
+                )
+                await conn.execute(
+                    """
+                    UPDATE workspace_chat_messages
+                    SET chat_session_id = $1
+                    WHERE workspace_id = $2 AND chat_session_id IS NULL
+                    """,
+                    session_row["id"],
+                    workspace_id,
+                )
     return pool
 
