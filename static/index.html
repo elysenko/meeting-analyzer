@@ -7206,32 +7206,39 @@ async function openCanvasLinkModal() {
   });
 }
 
+/* What a Canvas sync did, one sentence per line. */
+function canvasSyncMessage(result) {
+  if (!result.success) return 'Sync failed. ' + (result.error || result.detail || '');
+  var counts = result.synced.assignments + ' assignments, ' + result.synced.files + ' files';
+  var lines = ['Synced: ' + counts + (result.synced.syllabus ? ', syllabus' : '')];
+  (result.errors || []).forEach(function(reason) { lines.push('Not synced: ' + reason); });
+  return lines.join('\n');
+}
+
 async function triggerCanvasSync() {
   if (!currentWorkspaceId) return;
+  var workspaceId = currentWorkspaceId;
   var syncBtn = document.getElementById('wsCanvasSyncBtn');
-  var statusEl = document.getElementById('wsCanvasStatus');
   var originalText = syncBtn.textContent;
+  var note = document.createElement('div');
+  note.style.cssText = 'font-size:0.75rem;margin-top:0.25rem;white-space:pre-line;color:#c0392b';
   syncBtn.disabled = true;
   syncBtn.textContent = 'Syncing...';
   try {
-    var resp = await fetch('/workspaces/' + currentWorkspaceId + '/canvas-sync', { method: 'POST' });
+    var resp = await fetch('/workspaces/' + workspaceId + '/canvas-sync', { method: 'POST' });
     var result = await resp.json();
-    if (result.success) {
-      var msg = 'Synced: ' + result.synced.assignments + ' assignments, ' + result.synced.files + ' files';
-      if (result.synced.syllabus) msg += ', syllabus';
-      statusEl.innerHTML = statusEl.innerHTML + '<div style="font-size:0.75rem;color:#27ae60;margin-top:0.25rem">' + esc(msg) + '</div>';
-    } else if (result.error) {
-      statusEl.innerHTML = statusEl.innerHTML + '<div style="font-size:0.75rem;color:#c0392b;margin-top:0.25rem">' + esc(result.error) + '</div>';
-    }
-    // Refresh the documents and calendar
-    if (typeof loadWorkspaceDocuments === 'function') loadWorkspaceDocuments();
-    if (typeof loadWorkspaceCalendar === 'function') loadWorkspaceCalendar();
+    note.textContent = canvasSyncMessage(result);
+    if (result.success && !result.errors) note.style.color = '#27ae60';
+    loadDocuments();
+    loadWorkspaceCalendar();
   } catch (e) {
-    statusEl.innerHTML = statusEl.innerHTML + '<div style="font-size:0.75rem;color:#c0392b;margin-top:0.25rem">Sync failed.</div>';
+    note.textContent = 'Sync failed.';
   }
   syncBtn.disabled = false;
   syncBtn.textContent = originalText;
-  refreshCanvasStatus();
+  // This redraws the status box, so the result goes in afterwards.
+  await refreshCanvasStatus();
+  if (currentWorkspaceId === workspaceId) document.getElementById('wsCanvasStatus').appendChild(note);
 }
 
 document.getElementById('wsCanvasSyncBtn').addEventListener('click', triggerCanvasSync);

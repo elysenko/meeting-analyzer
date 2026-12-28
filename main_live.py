@@ -12772,7 +12772,7 @@ async def analyze_document_summary(request: Request, workspace_id: int, doc_id: 
         await _analyze_document_and_store(doc_id, workspace_id, extracted_text)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Document analysis failed: {exc}") from exc
-    return await get_document_detail(workspace_id, doc_id)
+    return await get_document_detail(request, workspace_id, doc_id)
 
 
 @app.post("/workspaces/{workspace_id}/documents/{doc_id}/rotate-pages")
