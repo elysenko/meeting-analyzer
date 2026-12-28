@@ -148,6 +148,7 @@ async def ensure_document_chunks(pool, workspace_id: int, document_ids: list[int
             WHERE d.workspace_id = $1
               AND d.id = ANY($2::int[])
               AND COALESCE(d.extracted_text, '') <> ''
+              AND NOT d.is_earlier_version
               AND NOT EXISTS (
                     SELECT 1
                     FROM document_chunks dc
@@ -345,6 +346,7 @@ async def retrieve_document_evidence(
                     WHERE dc.workspace_id = $1
                       AND dc.document_id = ANY($2::int[])
                       AND dc.embedding IS NOT NULL
+                      AND NOT d.is_earlier_version
                     ORDER BY dc.embedding <=> $3
                     LIMIT $4
                     """,
@@ -367,6 +369,7 @@ async def retrieve_document_evidence(
                 WHERE dc.workspace_id = $1
                   AND dc.document_id = ANY($2::int[])
                   AND dc.search_vector @@ plainto_tsquery('english', $3)
+                  AND NOT d.is_earlier_version
                 ORDER BY score DESC, dc.document_id, dc.chunk_index
                 LIMIT $4
                 """,
@@ -401,7 +404,7 @@ async def retrieve_document_evidence(
             """
             SELECT id, filename, executive_summary, extracted_text, mime_type
             FROM documents
-            WHERE workspace_id = $1 AND id = ANY($2::int[])
+            WHERE workspace_id = $1 AND id = ANY($2::int[]) AND NOT is_earlier_version
             ORDER BY uploaded_at DESC
             LIMIT $3
             """,

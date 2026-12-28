@@ -671,6 +671,7 @@ async def init_db(database_url: str) -> asyncpg.Pool:
         await conn.execute("ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS canvas_last_synced_at TIMESTAMPTZ")
         await conn.execute("ALTER TABLE documents ADD COLUMN IF NOT EXISTS canvas_file_id TEXT")
         await conn.execute("ALTER TABLE documents ADD COLUMN IF NOT EXISTS canvas_modified_at TIMESTAMPTZ")
+        await conn.execute("ALTER TABLE documents ADD COLUMN IF NOT EXISTS is_earlier_version BOOLEAN NOT NULL DEFAULT FALSE")
         # Calendar events source tracking for Canvas assignments
         await conn.execute("ALTER TABLE calendar_events ADD COLUMN IF NOT EXISTS source_type TEXT DEFAULT 'manual'")
         await conn.execute("ALTER TABLE calendar_events ADD COLUMN IF NOT EXISTS source_id TEXT")

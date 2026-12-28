@@ -65,7 +65,10 @@ async def _stored_content(
 
 
 async def _keep_earlier_version(conn: Any, current: Any, new_key: str) -> None:
-    """Point the document at the new file and move its earlier file, text and search entries to their own document."""
+    """Point the document at the new file and move its earlier file, text and search entries to their own document.
+
+    The mark on that document keeps outdated facts out of AI answers: search and the start-up catch-up skip it.
+    """
     name, extension = os.path.splitext(current["filename"])
     earlier_name = f"{name} (earlier version from {current['uploaded_at']:%Y-%m-%d}){extension}"
     # First, because no two documents may point at the same stored file.
@@ -73,10 +76,10 @@ async def _keep_earlier_version(conn: Any, current: Any, new_key: str) -> None:
     earlier_id = await conn.fetchval(
         """INSERT INTO documents (filename, object_key, workspace_id, user_id, folder_path, file_size, mime_type, uploaded_at,
                                   extracted_text, executive_summary, key_takeaways, analyzed_at, analysis_provider,
-                                  analysis_model, tables_json, preview_pdf_key)
+                                  analysis_model, tables_json, preview_pdf_key, is_earlier_version)
            SELECT $1, $2, workspace_id, user_id, folder_path, file_size, mime_type, uploaded_at,
                   extracted_text, executive_summary, key_takeaways, analyzed_at, analysis_provider,
-                  analysis_model, tables_json, preview_pdf_key
+                  analysis_model, tables_json, preview_pdf_key, TRUE
            FROM documents WHERE id = $3
            RETURNING id""",
         earlier_name, current["object_key"], current["id"],
