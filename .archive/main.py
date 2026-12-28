@@ -31,14 +31,11 @@ WHISPER_LIVE_URL = os.getenv("WHISPER_LIVE_URL", "ws://whisper-live:9090")
 PIPER_TTS_URL = os.getenv("PIPER_TTS_URL", "http://piper-tts:5000")
 CLAUDE_API_KEY = os.getenv("CLAUDE_API_KEY", "")
 PIPER_MODEL_PATH = os.getenv("PIPER_MODEL_PATH", "/models/en_US-lessac-medium.onnx")
-DATABASE_URL = os.getenv(
-    "DATABASE_URL",
-    "postgresql://analyzer:analyzer-pass-2026@analyzer-postgres:5432/analyzer",
-)
+DATABASE_URL = os.environ["DATABASE_URL"]
 MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "minio.whisper.svc.cluster.local:9000")
 MINIO_BUCKET = os.getenv("MINIO_BUCKET", "mp4-reader")
-MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY", "minio-mp4reader")
-MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY", "minio-mp4reader-secret-2026")
+MINIO_ACCESS_KEY = os.environ["MINIO_ACCESS_KEY"]
+MINIO_SECRET_KEY = os.environ["MINIO_SECRET_KEY"]
 
 # Keycloak OAuth2/OIDC Configuration
 KEYCLOAK_URL = os.getenv("KEYCLOAK_URL", "http://keycloak.keycloak.svc.cluster.local:8080")
@@ -53,7 +50,7 @@ APP_PATH_PREFIX = os.getenv("APP_PATH_PREFIX", "")
 LIVEKIT_WS_URL = os.getenv("LIVEKIT_WS_URL", "wss://jetson-orin.desmana-truck.ts.net")
 LIVEKIT_INTERNAL_URL = os.getenv("LIVEKIT_INTERNAL_URL", "http://livekit-service.robert.svc.cluster.local:7880")
 LIVEKIT_API_KEY = os.getenv("LIVEKIT_API_KEY", "devkey")
-LIVEKIT_API_SECRET = os.getenv("LIVEKIT_API_SECRET", "secret123456789")
+LIVEKIT_API_SECRET = os.environ["LIVEKIT_API_SECRET"]
 
 # Team Chat Widget (Matrix-based agent chat)
 TEAM_CHAT_HOMESERVER = os.getenv("TEAM_CHAT_HOMESERVER", "")

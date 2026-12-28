@@ -13,6 +13,7 @@ import argparse
 import asyncio
 import logging
 import os
+import sys
 import time
 
 import asyncpg
@@ -20,10 +21,7 @@ import asyncpg
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("backfill-embeddings")
 
-DATABASE_URL = os.getenv(
-    "DATABASE_URL",
-    "postgresql://analyzer:analyzer-pass-2026@analyzer-postgres:5432/analyzer",
-)
+DATABASE_URL = os.environ.get("DATABASE_URL") or sys.exit("Missing setting: DATABASE_URL")
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5")
 
 
