@@ -2148,7 +2148,8 @@ async def _drive_list_files(token: str, query: str) -> list[dict]:
                 params=params,
             )
             if not resp.is_success:
-                break
+                logger.warning("Drive listing failed: %s", resp.text[:200])
+                raise HTTPException(502, "Google Drive did not list all files. Please try again.")
             data = resp.json()
             all_files.extend(data.get("files", []))
             page_token = data.get("nextPageToken", "")
@@ -2276,9 +2277,57 @@ async def _sync_single_drive_file(
     return result
 
 
+def _linked_drive_folders(ws: Any) -> list[dict]:
+    """The Drive folders linked to this workspace row; "new" marks one whose files are not imported yet."""
+    folders = _json_list(ws["drive_folders"])
+    if not folders and ws["drive_folder_id"]:
+        folders = [{"id": ws["drive_folder_id"], "name": ws["drive_folder_name"] or "Drive Folder"}]
+    return folders
+
+
+async def _workspace_drive_documents(workspace_id: int) -> dict[str, dict]:
+    """The workspace's documents that came from Drive, by Drive file id."""
+    async with app.state.db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT id, drive_file_id, drive_modified_time, filename, (executive_summary IS NOT NULL AND executive_summary != '') as has_summary FROM documents WHERE workspace_id = $1 AND drive_file_id IS NOT NULL",
+            workspace_id,
+        )
+    return {r["drive_file_id"]: dict(r) for r in rows}
+
+
+async def _import_drive_folders(folders: list[dict], workspace_id: int, user_id: str, token: str) -> tuple[int, int]:
+    """Add or update every file of these folders. Returns how many were added and updated.
+    Nothing is deleted here: a file missing from a listing may only have moved or been unlinked."""
+    files = {}
+    for folder in folders:
+        for f in await _list_drive_folder_recursive(token, folder["id"]):
+            files.setdefault(f["id"], f)
+    existing_map = await _workspace_drive_documents(workspace_id)
+    added = updated = 0
+    for f in files.values():
+        result = await _sync_single_drive_file(f, workspace_id, user_id, token, existing_map)
+        added += result.get("added", 0)
+        updated += result.get("updated", 0)
+    return added, updated
+
+
+async def _save_drive_sync(workspace_id: int, changes_token: str | None, imported: list[dict]) -> None:
+    """Remember where the next sync starts and that these folders are imported."""
+    done = {f["id"] for f in imported}
+    async with app.state.db_pool.acquire() as conn, conn.transaction():
+        # Read again: a folder linked while this sync ran must stay marked as new.
+        row = await conn.fetchrow("SELECT drive_folders FROM workspaces WHERE id = $1 FOR UPDATE", workspace_id)
+        folders = [{"id": f["id"], "name": f["name"]} if f["id"] in done else f
+                   for f in _json_list(row["drive_folders"] if row else None)]
+        await conn.execute(
+            "UPDATE workspaces SET drive_last_synced_at = NOW(), drive_changes_token = $1, drive_folders = $2::jsonb WHERE id = $3",
+            changes_token or None, json.dumps(folders), workspace_id,
+        )
+
+
 async def _sync_workspace_drive(workspace_id: int, user_id: str) -> dict:
     """Sync a workspace's documents with its linked Google Drive folders.
-    Uses Changes API for incremental sync after first full sync."""
+    A folder's files are listed once, after it is linked; from then on Google reports the changes."""
     async with app.state.db_pool.acquire() as conn:
         ws = await conn.fetchrow(
             "SELECT drive_folder_id, drive_folder_name, drive_folders, drive_changes_token FROM workspaces WHERE id = $1",
@@ -2287,11 +2336,7 @@ async def _sync_workspace_drive(workspace_id: int, user_id: str) -> dict:
     if not ws:
         return {"synced": False, "reason": "Workspace not found"}
 
-    folders = []
-    if ws["drive_folders"] and isinstance(ws["drive_folders"], list) and len(ws["drive_folders"]) > 0:
-        folders = ws["drive_folders"]
-    elif ws["drive_folder_id"]:
-        folders = [{"id": ws["drive_folder_id"], "name": ws["drive_folder_name"] or "Drive Folder"}]
+    folders = _linked_drive_folders(ws)
     if not folders:
         return {"synced": False, "reason": "No Drive folder linked"}
 
@@ -2308,49 +2353,12 @@ async def _sync_workspace_drive(workspace_id: int, user_id: str) -> dict:
 
     changes_token = ws["drive_changes_token"]
     folder_ids = {f["id"] for f in folders}
-    added = 0
-    updated = 0
     removed = 0
+    first_sync = not changes_token
+    to_import = folders if first_sync else [f for f in folders if f.get("new")]
 
-    if not changes_token:
-        # First sync: full listing
-        logger.info("Drive sync workspace %s: full listing (no changes token)", workspace_id)
-        drive_files = []
-        for folder in folders:
-            folder_files = await _list_drive_folder_recursive(token, folder["id"])
-            drive_files.extend(folder_files)
-        # Dedupe
-        seen = set()
-        deduped = []
-        for f in drive_files:
-            if f["id"] not in seen:
-                seen.add(f["id"])
-                deduped.append(f)
-        drive_files = deduped
-
-        # Get existing
-        async with app.state.db_pool.acquire() as conn:
-            existing = await conn.fetch(
-                "SELECT id, drive_file_id, drive_modified_time, filename, (executive_summary IS NOT NULL AND executive_summary != '') as has_summary FROM documents WHERE workspace_id = $1 AND drive_file_id IS NOT NULL",
-                workspace_id,
-            )
-        existing_map = {r["drive_file_id"]: dict(r) for r in existing}
-        drive_file_ids = {f["id"] for f in drive_files}
-
-        # Remove deleted
-        for drive_fid, doc in existing_map.items():
-            if drive_fid not in drive_file_ids:
-                async with app.state.db_pool.acquire() as conn:
-                    await conn.execute("DELETE FROM documents WHERE id = $1", doc["id"])
-                removed += 1
-
-        # Add or update
-        for f in drive_files:
-            result = await _sync_single_drive_file(f, workspace_id, user_id, token, existing_map)
-            added += result.get("added", 0)
-            updated += result.get("updated", 0)
-
-        # Get initial changes token
+    if first_sync:
+        # Asked for before the listing, so a change made meanwhile is seen by the next sync.
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
                 resp = await client.get(
@@ -2363,15 +2371,13 @@ async def _sync_workspace_drive(workspace_id: int, user_id: str) -> dict:
         except Exception as exc:
             logger.warning("Failed to get Drive changes token: %s", exc)
 
-    else:
+    logger.info("Drive sync workspace %s: listing %d folder(s) in full", workspace_id, len(to_import))
+    added, updated = await _import_drive_folders(to_import, workspace_id, user_id, token)
+
+    if not first_sync:
         # Incremental sync via Changes API
         logger.info("Drive sync workspace %s: incremental (token=%s)", workspace_id, changes_token[:20])
-        async with app.state.db_pool.acquire() as conn:
-            existing = await conn.fetch(
-                "SELECT id, drive_file_id, drive_modified_time, filename, (executive_summary IS NOT NULL AND executive_summary != '') as has_summary FROM documents WHERE workspace_id = $1 AND drive_file_id IS NOT NULL",
-                workspace_id,
-            )
-        existing_map = {r["drive_file_id"]: dict(r) for r in existing}
+        existing_map = await _workspace_drive_documents(workspace_id)
 
         new_token = changes_token
         async with httpx.AsyncClient(timeout=15.0) as client:
@@ -2440,12 +2446,7 @@ async def _sync_workspace_drive(workspace_id: int, user_id: str) -> dict:
         except Exception as exc:
             logger.warning("Drive sync: analysis failed for %s: %s", row["filename"], exc)
 
-    # Update last synced time + changes token
-    async with app.state.db_pool.acquire() as conn:
-        await conn.execute(
-            "UPDATE workspaces SET drive_last_synced_at = NOW(), drive_changes_token = $1 WHERE id = $2",
-            changes_token or None, workspace_id,
-        )
+    await _save_drive_sync(workspace_id, changes_token, to_import)
 
     logger.info("Drive sync workspace %s: added=%d updated=%d removed=%d analyzed=%d", workspace_id, added, updated, removed, analyzed)
     return {"synced": True, "added": added, "updated": updated, "removed": removed}
@@ -2461,11 +2462,11 @@ async def workspace_drive_link(request: Request, workspace_id: int, body: dict):
         raise HTTPException(status_code=400, detail="folder_id is required")
 
     async with app.state.db_pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT drive_folders FROM workspaces WHERE id = $1", workspace_id)
-        existing = row["drive_folders"] if row and row["drive_folders"] else []
+        row = await conn.fetchrow("SELECT drive_folder_id, drive_folder_name, drive_folders FROM workspaces WHERE id = $1", workspace_id)
+        existing = _linked_drive_folders(row) if row else []
         # Don't add duplicate
         if not any(f["id"] == folder_id for f in existing):
-            existing.append({"id": folder_id, "name": folder_name})
+            existing.append({"id": folder_id, "name": folder_name, "new": True})
         await conn.execute(
             "UPDATE workspaces SET drive_folders = $1::jsonb, drive_folder_id = $2, drive_folder_name = $3, drive_last_synced_at = NULL WHERE id = $4",
             json.dumps(existing), folder_id, folder_name, workspace_id,
@@ -2480,8 +2481,8 @@ async def workspace_drive_unlink(request: Request, workspace_id: int, body: dict
     folder_id = body.get("folder_id", "") if body else ""
     async with app.state.db_pool.acquire() as conn:
         if folder_id:
-            row = await conn.fetchrow("SELECT drive_folders FROM workspaces WHERE id = $1", workspace_id)
-            existing = row["drive_folders"] if row and row["drive_folders"] else []
+            row = await conn.fetchrow("SELECT drive_folder_id, drive_folder_name, drive_folders FROM workspaces WHERE id = $1", workspace_id)
+            existing = _linked_drive_folders(row) if row else []
             existing = [f for f in existing if f["id"] != folder_id]
             await conn.execute(
                 "UPDATE workspaces SET drive_folders = $1::jsonb, drive_folder_id = $2, drive_folder_name = $3 WHERE id = $4",
@@ -2520,9 +2521,7 @@ async def workspace_drive_status(request: Request, workspace_id: int):
         )
     if not ws:
         raise HTTPException(status_code=404)
-    folders = ws["drive_folders"] if ws["drive_folders"] and isinstance(ws["drive_folders"], list) else []
-    if not folders and ws["drive_folder_id"]:
-        folders = [{"id": ws["drive_folder_id"], "name": ws["drive_folder_name"] or "Drive Folder"}]
+    folders = _linked_drive_folders(ws)
     return {
         "linked": len(folders) > 0,
         "folders": folders,

@@ -6867,6 +6867,8 @@ async function triggerDriveSync(workspaceId) {
       if (result.added || result.updated || result.removed) {
         loadDocuments();
       }
+    } else if (syncMsg) {
+      syncMsg.textContent = 'Drive sync did not finish. ' + (result.reason || result.detail || '');
     }
   } catch (e) { /* silent */ }
 }
