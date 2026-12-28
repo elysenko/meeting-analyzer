@@ -106,7 +106,7 @@ from models import (  # noqa: E402
 from core.database import init_db_pool
 from core.required_settings import missing_message, require_settings
 from core.storage_errors import STORAGE_LIMITS, StorageProblem, plain_storage_errors, show_storage_problem
-from services.pdf_fast_view import store_fast_view_copy  # noqa: E402
+from services.pdf_fast_view import save_rotated_copy, store_fast_view_copy  # noqa: E402
 
 
 async def init_db():
@@ -12170,7 +12170,10 @@ def _serialize_document_row(
     data["has_text"] = bool(str(extracted_text or "").strip())
     data["has_summary"] = bool(str(data.get("executive_summary") or "").strip())
     data["has_tables"] = bool(tables)
-    data["has_preview"] = bool(data.get("preview_pdf_key"))
+    preview_key = data.pop("preview_pdf_key", None)
+    data["has_preview"] = bool(preview_key)
+    # Changes with every new copy, so a browser never shows an older one it has kept.
+    data["preview_version"] = preview_key.rsplit("/", 1)[-1].split("_", 1)[0] if preview_key else None
     data["pending"] = supports_text and extracted_text is None
     # Determine document source
     if data.get("canvas_file_id"):
@@ -12182,7 +12185,6 @@ def _serialize_document_row(
     if not include_text:
         data.pop("extracted_text", None)
         data.pop("tables_json", None)
-    data.pop("preview_pdf_key", None)
     return data
 
 
@@ -12829,13 +12831,13 @@ async def analyze_document_summary(request: Request, workspace_id: int, doc_id: 
 
 @app.post("/workspaces/{workspace_id}/documents/{doc_id}/rotate-pages")
 async def rotate_document_pages(request: Request, workspace_id: int, doc_id: int, body: RotatePagesRequest):
-    """Rotate pages in a stored PDF (raw file and/or preview) and overwrite in MinIO."""
+    """Rotate pages in the copy people view; the uploaded file is never changed."""
     await _ensure_user_workspace(request, workspace_id)
     if body.degrees not in (90, 180, 270):
         raise HTTPException(status_code=400, detail="degrees must be 90, 180, or 270")
     async with app.state.db_pool.acquire() as conn:
         row = await conn.fetchrow(
-            "SELECT object_key, mime_type, filename, preview_pdf_key FROM documents WHERE id = $1 AND workspace_id = $2",
+            "SELECT id, workspace_id, object_key, mime_type, filename, preview_pdf_key FROM documents WHERE id = $1 AND workspace_id = $2",
             doc_id, workspace_id,
         )
     if not row:
@@ -12844,26 +12846,17 @@ async def rotate_document_pages(request: Request, workspace_id: int, doc_id: int
     is_pdf = (row["mime_type"] == "application/pdf" or
               (row["filename"] or "").lower().endswith(".pdf"))
 
-    keys_to_rotate = []
-    if is_pdf and row["object_key"]:
-        keys_to_rotate.append(row["object_key"])
-    if row["preview_pdf_key"] and row["preview_pdf_key"] not in keys_to_rotate:
-        keys_to_rotate.append(row["preview_pdf_key"])
-
-    if not keys_to_rotate:
+    source_key = row["preview_pdf_key"] or (row["object_key"] if is_pdf else None)
+    if not source_key:
         raise HTTPException(status_code=400, detail="No PDF data found for this document.")
 
     async with _get_minio_client() as client:
-        for key in keys_to_rotate:
-            resp = await client.get_object(Bucket=MINIO_BUCKET, Key=key)
-            data = await resp["Body"].read()
-            rotated = await asyncio.to_thread(
-                _rotate_pdf_pages_sync, data, body.degrees, body.landscape_only, body.page_indices
-            )
-            await client.put_object(
-                Bucket=MINIO_BUCKET, Key=key, Body=rotated,
-                ContentType="application/pdf",
-            )
+        resp = await client.get_object(Bucket=MINIO_BUCKET, Key=source_key)
+        data = await resp["Body"].read()
+    rotated = await asyncio.to_thread(
+        _rotate_pdf_pages_sync, data, body.degrees, body.landscape_only, body.page_indices
+    )
+    await save_rotated_copy(app.state.db_pool, _get_minio_client, MINIO_BUCKET, row, rotated)
     return await get_document_detail(request, workspace_id, doc_id)
 
 
