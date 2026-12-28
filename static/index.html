@@ -3578,6 +3578,7 @@
         <button class="accent-btn" id="libraryUploadBtn">Upload Document</button>
         <input type="file" id="libraryFileInput" accept=".pdf,.doc,.docx,.xls,.xlsx,.txt,.csv,.md,.png,.jpg,.jpeg,.webp" multiple style="display:none">
       </div>
+      <div id="libraryUploadNotice" role="alert" class="empty-state" style="padding:0.75rem" hidden></div>
       <div id="libraryDocList" class="library-list">
         <div class="empty-state">Loading...</div>
       </div>
@@ -8244,12 +8245,29 @@ document.getElementById('libraryDriveBtn').addEventListener('click', async funct
 document.getElementById('libraryFileInput').addEventListener('change', async function() {
   var files = Array.from(this.files);
   this.value = '';
+  var notice = document.getElementById('libraryUploadNotice');
+  notice.hidden = true;
+  var failures = [];
   for (var i = 0; i < files.length; i++) {
     var fd = new FormData();
     fd.append('file', files[i]);
+    var detail = 'Please try again.';
     try {
-      await fetch('/library/documents', { method: 'POST', body: fd });
-    } catch (e) {}
+      var resp = await fetch('/library/documents', { method: 'POST', body: fd });
+      if (!resp.ok) {
+        try {
+          var body = await resp.json();
+          if (typeof body.detail === 'string') detail = body.detail;
+        } catch (e) {}
+        failures.push(files[i].name + ' was not saved. ' + detail);
+      }
+    } catch (e) {
+      failures.push(files[i].name + ' was not saved. ' + detail);
+    }
+  }
+  if (failures.length) {
+    notice.textContent = failures.join(' ');
+    notice.hidden = false;
   }
   loadLibrary();
 });
@@ -12293,7 +12311,7 @@ function getDocumentPreviewHtml(doc) {
   var ext = (doc.filename || '').split('.').pop().toLowerCase();
   var mime = (doc.mime_type || '').toLowerCase();
   if (['png','jpg','jpeg','gif','webp','svg','bmp','ico'].indexOf(ext) !== -1 || mime.startsWith('image/')) {
-    return '<img src="' + base + '/documents/' + doc.id + '/raw" style="max-width:100%;max-height:450px;border-radius:4px">';
+    return '<img src="' + base + '/documents/' + doc.id + '/raw" alt="This picture can\'t be opened right now." style="max-width:100%;max-height:450px;border-radius:4px">';
   }
   if (ext === 'pdf' || mime === 'application/pdf') {
     return '<iframe src="' + base + '/documents/' + doc.id + '/raw" style="width:100%;height:450px;border:none;border-radius:4px" allowfullscreen></iframe>';
