@@ -3022,7 +3022,7 @@
         <div class="doc-upload-hint" id="docUploadHint">PDF, DOCX, XLSX, TXT, CSV, MD, PNG, JPG, WEBP &middot; or click to browse</div>
         <div class="doc-upload-status" id="docUploadStatus"></div>
         <div class="queue-list" id="docUploadQueueList"></div>
-        <input type="file" id="docFileInput" accept=".pdf,.doc,.docx,.xls,.xlsx,.txt,.csv,.md,.log,.json,.yaml,.yml,.png,.jpg,.jpeg,.webp,.gif" multiple>
+        <input type="file" id="docFileInput" data-testid="document-file-input" accept=".pdf,.doc,.docx,.xls,.xlsx,.txt,.csv,.md,.log,.json,.yaml,.yml,.png,.jpg,.jpeg,.webp,.gif" multiple>
       </div>
       <div id="driveImportSection" style="display:none;margin-top:0.5rem">
         <button id="driveImportBtn" class="plain-btn import">
@@ -3035,7 +3035,7 @@
           <button id="docDeleteSelected" class="folder-action-btn" style="color:var(--red)" disabled>Delete Selected</button>
           <span id="docSelectCount" class="small-note"></span>
         </div>
-        <div class="empty-state" id="docEmptyState">No documents uploaded yet.</div>
+        <div class="empty-state" id="docEmptyState" data-testid="document-list-empty-message">No documents uploaded yet.</div>
         <table class="doc-table" id="docTable" style="display:none">
           <thead>
             <tr>
@@ -12233,6 +12233,7 @@ function expandDocPreview() {
   if (iframe) {
     var newFrame = document.createElement('iframe');
     newFrame.src = iframe.src;
+    newFrame.dataset.testid = 'document-full-screen-view';
     newFrame.setAttribute('allowfullscreen', '');
 
     /* Per-page rotate bar — only for PDFs */
@@ -12241,6 +12242,7 @@ function expandDocPreview() {
 
     var rotateLbl = document.createElement('label');
     rotateLbl.textContent = 'Page';
+    rotateLbl.dataset.testid = 'document-turn-message';
     rotateLbl.setAttribute('for', 'docFsRotatePageInput');
 
     var pageInput = document.createElement('input');
@@ -12253,6 +12255,7 @@ function expandDocPreview() {
 
     var rotateBtn = document.createElement('button');
     rotateBtn.id = 'docFsRotateBtn';
+    rotateBtn.dataset.testid = 'document-turn-button';
     rotateBtn.textContent = '⟳ Rotate 90°';
     rotateBtn.title = 'Rotate this page 90° clockwise. Only the view changes; Download gives the file as it was uploaded.';
 
@@ -12376,9 +12379,9 @@ async function showDocumentPreview(docId) {
   analyzeBtn.textContent = isActiveDocAnalysis ? 'Analyzing...' : 'Analyze';
   let html = '';
   /* Document preview */
-  html += '<div class="result-section"><div class="label">Preview <span class="label-line"></span><button class="doc-fs-btn" onclick="expandDocPreview()" title="Full screen">&#x26F6; Full screen</button></div>';
+  html += '<div class="result-section"><div class="label">Preview <span class="label-line"></span><button class="doc-fs-btn" data-testid="document-full-screen-button" onclick="expandDocPreview()" title="Full screen">&#x26F6; Full screen</button></div>';
   if (doc.is_damaged) {
-    html += '<div class="status-strip" id="docDamagedNote">This PDF looks damaged, cut off or locked, so parts of it may be missing.' +
+    html += '<div class="status-strip" id="docDamagedNote" data-testid="document-damaged-note">This PDF looks damaged, cut off or locked, so parts of it may be missing.' +
       (doc.has_preview ? '' : ' It is shown exactly as it was uploaded.') + '</div>';
   }
   html += '<div id="docPreviewMedia">' + getDocumentPreviewHtml(doc) + '</div>';
@@ -15523,7 +15526,7 @@ async function loadDocuments() {
         const checked = docSelectedIds.has(d.id) ? ' checked' : '';
         return '<tr>' +
           '<td><input type="checkbox" class="doc-select-cb" data-doc-select="' + d.id + '"' + checked + '></td>' +
-          '<td class="doc-name"><button class="context-preview-link" type="button" data-doc-preview="' + d.id + '">' + (d.folder_path ? '<span style="color:#888;font-size:0.75rem">' + esc(d.folder_path) + '</span>' : '') + esc(d.filename) + _driveIndicator(d) + _canvasIndicator(d) + '</button></td>' +
+          '<td class="doc-name"><button class="context-preview-link" type="button" data-testid="document-open-button" data-doc-preview="' + d.id + '">' + (d.folder_path ? '<span style="color:#888;font-size:0.75rem">' + esc(d.folder_path) + '</span>' : '') + esc(d.filename) + _driveIndicator(d) + _canvasIndicator(d) + '</button></td>' +
           '<td class="doc-size">' + fmtBytes(d.file_size) + '</td>' +
           '<td><span class="doc-type-badge">' + docExtension(d.filename) + '</span></td>' +
           '<td class="doc-size">' + fmtDate(d.uploaded_at) + '</td>' +
