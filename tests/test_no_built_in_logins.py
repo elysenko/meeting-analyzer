@@ -144,10 +144,11 @@ class Storage(unittest.TestCase):
             shared = load_function("services/storage.py", "get_minio_client", **values)
             main = load_function("main_live.py", "_get_minio_client", app=app, **values)
             for opener in (lambda: shared(session), main):
-                with self.assertRaises(FakeHTTPException) as caught:
+                with self.assertLogs("meeting-analyzer", "WARNING") as logs, self.assertRaises(FakeHTTPException) as caught:
                     opener()
                 self.assertEqual(caught.exception.status_code, 503)
-                self.assertIn(f"Missing setting: {missing}", caught.exception.detail)
+                self.assertEqual(caught.exception.detail, "Document storage is off for now.")
+                self.assertIn(f"Missing setting: {missing}", "\n".join(logs.output))
 
     def test_every_direct_storage_call_in_the_main_file_is_checked(self):
         lines = (ROOT / "main_live.py").read_text(encoding="utf-8").splitlines()
@@ -172,11 +173,22 @@ class VideoCalls(unittest.TestCase):
         signer = types.SimpleNamespace(encode=lambda claims, key, algorithm: "signed")
         for filename, name in self.PLACES:
             sign = load_function(filename, name, jwt=signer, LIVEKIT_API_SECRET="")
-            with self.assertRaises(FakeHTTPException, msg=filename) as caught:
+            with self.assertLogs("meeting-analyzer", "WARNING") as logs, self.assertRaises(FakeHTTPException, msg=filename) as caught:
                 sign({})
             self.assertEqual(caught.exception.status_code, 503)
-            self.assertIn("Missing setting: LIVEKIT_API_SECRET", caught.exception.detail)
+            self.assertEqual(caught.exception.detail, "Video calls are off for now.")
+            self.assertIn("Missing setting: LIVEKIT_API_SECRET", "\n".join(logs.output))
             self.assertEqual(load_function(filename, name, jwt=signer, LIVEKIT_API_SECRET="test")({}), "signed")
+
+
+class CallPage(unittest.TestCase):
+    def test_page_shows_the_plain_message_from_the_server(self):
+        page = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        for address, end in (("/livekit/rooms", "'No active rooms'"), ("/livekit/token", "tokenData = await")):
+            start = page.index(f"fetch('{address}'")
+            answer = page[start:page.index(end, start)]
+            self.assertRegex(answer, r"!\w+\.ok", address)
+            self.assertIn(".detail", answer, address)
 
 
 class Scripts(unittest.TestCase):
