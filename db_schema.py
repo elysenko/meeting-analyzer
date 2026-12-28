@@ -94,13 +94,17 @@ async def init_db(database_url: str) -> asyncpg.Pool:
         await conn.execute("ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS user_id TEXT")
         await conn.execute("ALTER TABLE workspace_folders ADD COLUMN IF NOT EXISTS user_id TEXT")
         await conn.execute("ALTER TABLE meetings ADD COLUMN IF NOT EXISTS user_id TEXT")
-        for _tbl in ('workspaces', 'meetings'):
+        # Each statement is written out in full: the security scan refuses SQL built from strings.
+        for _tbl, _to_text in (
+            ('workspaces', "ALTER TABLE workspaces ALTER COLUMN user_id TYPE TEXT USING user_id::TEXT"),
+            ('meetings', "ALTER TABLE meetings ALTER COLUMN user_id TYPE TEXT USING user_id::TEXT"),
+        ):
             _col_type = await conn.fetchval(
                 "SELECT data_type FROM information_schema.columns "
                 "WHERE table_name = $1 AND column_name = 'user_id'", _tbl
             )
             if _col_type and _col_type != 'text':
-                await conn.execute(f"ALTER TABLE {_tbl} ALTER COLUMN user_id TYPE TEXT USING user_id::TEXT")
+                await conn.execute(_to_text)
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_workspaces_user_id ON workspaces(user_id)")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_workspace_folders_user_id ON workspace_folders(user_id)")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_meetings_user_id ON meetings(user_id)")
@@ -666,8 +670,11 @@ async def init_db(database_url: str) -> asyncpg.Pool:
         # Drive sync columns
         await conn.execute("ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS drive_folder_id TEXT")
         await conn.execute("ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS drive_folder_name TEXT")
+        await conn.execute("ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS drive_folders JSONB NOT NULL DEFAULT '[]'::jsonb")
         await conn.execute("ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS drive_last_synced_at TIMESTAMPTZ")
         await conn.execute("ALTER TABLE documents ADD COLUMN IF NOT EXISTS drive_file_id TEXT")
+        # A document from a linked Drive folder stays in Drive, so it has no storage address.
+        await conn.execute("ALTER TABLE documents ALTER COLUMN object_key DROP NOT NULL")
         await conn.execute("ALTER TABLE documents ADD COLUMN IF NOT EXISTS drive_modified_time TIMESTAMPTZ")
         await conn.execute("ALTER TABLE documents ADD COLUMN IF NOT EXISTS folder_path TEXT DEFAULT ''")
         await conn.execute("ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS drive_changes_token TEXT")
