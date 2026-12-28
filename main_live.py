@@ -2843,10 +2843,6 @@ async def _sync_workspace_canvas(workspace_id: int, user_id: str) -> dict:
             modified_at = file.get("modified_at") or file.get("updated_at")
             download_url = file.get("url", "")
 
-            # Skip files without download URL or very large files (>50MB)
-            if not download_url or size > 50 * 1024 * 1024:
-                continue
-
             # Check if already synced
             async with app.state.db_pool.acquire() as conn:
                 existing = await conn.fetchrow(
@@ -2864,11 +2860,19 @@ async def _sync_workspace_canvas(workspace_id: int, user_id: str) -> dict:
                     except Exception:
                         pass
 
+            if not download_url:
+                errors.append(f"{filename}: Canvas gives no download link for it. It may be locked.")
+                continue
+            if size > 50 * 1024 * 1024:
+                errors.append(f"{filename}: it is larger than 50 MB.")
+                continue
+
             # Download file content
             try:
                 content = await client.download_file(download_url)
             except Exception as exc:
                 logger.warning("Failed to download Canvas file %s: %s", filename, exc)
+                errors.append(f"{filename}: Canvas did not send the file.")
                 continue
 
             mod_dt = date_parser.parse(modified_at) if isinstance(modified_at, str) else modified_at
@@ -2880,8 +2884,14 @@ async def _sync_workspace_canvas(workspace_id: int, user_id: str) -> dict:
                 logger.warning("Failed to store Canvas file %s: %s", filename, problem.detail)
                 errors.append(f"{filename}: {problem.detail}")
                 continue
+            except Exception:
+                logger.exception("Failed to save Canvas file %s", filename)
+                errors.append(f"{filename}: it could not be saved.")
+                continue
 
             synced["files"] += 1
+        if len(files) > 50:
+            errors.append("Only the 50 most recently changed files are synced. Older files were not checked.")
     except Exception as exc:
         logger.error("Failed to sync Canvas files: %s", exc)
         errors.append(f"Files: {exc}")
