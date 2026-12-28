@@ -12245,7 +12245,7 @@ function expandDocPreview() {
     var rotateBtn = document.createElement('button');
     rotateBtn.id = 'docFsRotateBtn';
     rotateBtn.textContent = '⟳ Rotate 90°';
-    rotateBtn.title = 'Rotate this page 90° clockwise';
+    rotateBtn.title = 'Rotate this page 90° clockwise. Only the view changes; Download gives the file as it was uploaded.';
 
     rotateBtn.addEventListener('click', async function() {
       rotateBtn.disabled = true;
@@ -12265,7 +12265,7 @@ function expandDocPreview() {
             body: JSON.stringify(body) }
         );
         if (!resp.ok) throw new Error('Rotate failed');
-        newFrame.src = newFrame.src.split('?')[0] + '?v=' + Date.now();
+        iframe.src = newFrame.src = pdfViewUrl(await resp.json());
         rotateBtn.textContent = '⟳ Rotate 90°';
       } catch (e) {
         rotateBtn.textContent = 'Error — try again';
@@ -12311,6 +12311,12 @@ function expandDocPreview() {
   document.body.appendChild(overlay);
 }
 
+/* Address of the copy to view: the prepared or rotated one if there is one, else the uploaded file. */
+function pdfViewUrl(doc) {
+  var base = (typeof __BASE !== 'undefined' ? __BASE : '') + '/documents/' + doc.id;
+  return base + (doc.has_preview ? '/preview?v=' + encodeURIComponent(doc.preview_version) : '/raw');
+}
+
 function getDocumentPreviewHtml(doc) {
   var base = (typeof __BASE !== 'undefined' ? __BASE : '');
   if (doc.drive_file_id) {
@@ -12322,7 +12328,7 @@ function getDocumentPreviewHtml(doc) {
     return '<img src="' + base + '/documents/' + doc.id + '/raw" alt="This picture can\'t be opened right now." style="max-width:100%;max-height:450px;border-radius:4px">';
   }
   if (ext === 'pdf' || mime === 'application/pdf') {
-    return '<iframe src="' + base + '/documents/' + doc.id + '/raw" style="width:100%;height:450px;border:none;border-radius:4px" allowfullscreen></iframe>';
+    return '<iframe src="' + pdfViewUrl(doc) + '" style="width:100%;height:450px;border:none;border-radius:4px" allowfullscreen></iframe>';
   }
   if (['md','txt','log','csv','json','yaml','yml','xml','py','js','ts','html','css'].indexOf(ext) !== -1) {
     /* Text/code/markdown — show extracted text inline */
@@ -12336,7 +12342,7 @@ function getDocumentPreviewHtml(doc) {
   }
   /* DOCX, PPTX, XLSX — use server-side PDF preview if available */
   if (doc.has_preview) {
-    return '<iframe src="' + base + '/documents/' + doc.id + '/preview" style="width:100%;height:450px;border:none;border-radius:4px" allowfullscreen></iframe>';
+    return '<iframe src="' + pdfViewUrl(doc) + '" style="width:100%;height:450px;border:none;border-radius:4px" allowfullscreen></iframe>';
   }
   return '<div class="empty-state" style="padding:0.5rem">Preview is being generated — please check back in a moment.</div>';
 }
