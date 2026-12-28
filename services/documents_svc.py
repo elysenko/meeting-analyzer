@@ -811,8 +811,8 @@ async def extract_and_store(pool, minio_session, doc_id: int, workspace_id: int,
         else:
             extracted = await asyncio.to_thread(_extract_text_sync, data, mime_type, filename)
             tables = await asyncio.to_thread(_extract_tables_sync, data, mime_type, filename)
-        if extracted:
-            extracted = extracted.replace("\x00", "")
+        # "" means the file was read and has no text; NULL would leave it waiting to be read for ever.
+        extracted = (extracted or "").replace("\x00", "")
         async with pool.acquire() as conn:
             await conn.execute(
                 "UPDATE documents SET extracted_text = $1, tables_json = $2::jsonb, is_damaged = $4 WHERE id = $3",
