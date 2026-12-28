@@ -11,6 +11,7 @@ import re
 import subprocess
 import types
 import unittest
+from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any
 
@@ -123,6 +124,10 @@ class EarlierVersions(imports.ImportingAgain):
                 return None
 
             fetchrow = fetchval
+
+            @asynccontextmanager
+            async def transaction(self):
+                yield
 
         async def create_pool(*args, **kwargs):
             return NewDatabase()
