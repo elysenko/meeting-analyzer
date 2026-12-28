@@ -1857,7 +1857,7 @@ async def drive_import_files(request: Request, workspace_id: int, body: dict):
                 try:
                     from aiobotocore.session import get_session as get_aio_session
                     session = get_aio_session()
-                    require_settings("Document storage", MINIO_ACCESS_KEY=MINIO_ACCESS_KEY, MINIO_SECRET_KEY=MINIO_SECRET_KEY)
+                    require_settings("Document storage is off for now.", MINIO_ACCESS_KEY=MINIO_ACCESS_KEY, MINIO_SECRET_KEY=MINIO_SECRET_KEY)
                     async with session.create_client(
                         "s3",
                         endpoint_url=f"http://{MINIO_ENDPOINT}",
@@ -2148,7 +2148,7 @@ async def library_upload_document(request: Request, file: UploadFile = File(...)
     try:
         from aiobotocore.session import get_session as get_aio_session
         session = get_aio_session()
-        require_settings("Document storage", MINIO_ACCESS_KEY=MINIO_ACCESS_KEY, MINIO_SECRET_KEY=MINIO_SECRET_KEY)
+        require_settings("Document storage is off for now.", MINIO_ACCESS_KEY=MINIO_ACCESS_KEY, MINIO_SECRET_KEY=MINIO_SECRET_KEY)
         async with session.create_client(
             "s3", endpoint_url=f"http://{MINIO_ENDPOINT}",
             aws_access_key_id=MINIO_ACCESS_KEY, aws_secret_access_key=MINIO_SECRET_KEY,
@@ -2902,7 +2902,7 @@ async def _sync_workspace_canvas(workspace_id: int, user_id: str) -> dict:
             try:
                 from aiobotocore.session import get_session
                 session = get_session()
-                require_settings("Document storage", MINIO_ACCESS_KEY=MINIO_ACCESS_KEY, MINIO_SECRET_KEY=MINIO_SECRET_KEY)
+                require_settings("Document storage is off for now.", MINIO_ACCESS_KEY=MINIO_ACCESS_KEY, MINIO_SECRET_KEY=MINIO_SECRET_KEY)
                 async with session.create_client(
                     "s3",
                     endpoint_url=f"http://{MINIO_ENDPOINT}",
@@ -2968,7 +2968,7 @@ async def _sync_workspace_canvas(workspace_id: int, user_id: str) -> dict:
                 # Upload syllabus HTML to MinIO
                 from aiobotocore.session import get_session
                 session = get_session()
-                require_settings("Document storage", MINIO_ACCESS_KEY=MINIO_ACCESS_KEY, MINIO_SECRET_KEY=MINIO_SECRET_KEY)
+                require_settings("Document storage is off for now.", MINIO_ACCESS_KEY=MINIO_ACCESS_KEY, MINIO_SECRET_KEY=MINIO_SECRET_KEY)
                 async with session.create_client(
                     "s3",
                     endpoint_url=f"http://{MINIO_ENDPOINT}",
@@ -12490,7 +12490,7 @@ def _content_disposition(disposition: str, filename: str) -> str:
 
 
 def _get_minio_client():
-    require_settings("Document storage", MINIO_ACCESS_KEY=MINIO_ACCESS_KEY, MINIO_SECRET_KEY=MINIO_SECRET_KEY)
+    require_settings("Document storage is off for now.", MINIO_ACCESS_KEY=MINIO_ACCESS_KEY, MINIO_SECRET_KEY=MINIO_SECRET_KEY)
     if app.state.minio_client is None:
         # Lazy re-initialization: minio_client can be None if MinIO was
         # unavailable at startup or if this gunicorn worker's _init_minio()
@@ -13974,7 +13974,7 @@ class LiveKitTokenRequest(BaseModel):
 
 
 def _livekit_token(claims: dict) -> str:
-    require_settings("Video calls", LIVEKIT_API_SECRET=LIVEKIT_API_SECRET)
+    require_settings("Video calls are off for now.", LIVEKIT_API_SECRET=LIVEKIT_API_SECRET)
     return jwt.encode(claims, LIVEKIT_API_SECRET, algorithm="HS256")
 
 

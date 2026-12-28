@@ -26,7 +26,7 @@ def get_minio_client(session):
         async with get_minio_client(request.app.state.minio_client) as s3:
             ...
     """
-    require_settings("Document storage", MINIO_ACCESS_KEY=MINIO_ACCESS_KEY, MINIO_SECRET_KEY=MINIO_SECRET_KEY)
+    require_settings("Document storage is off for now.", MINIO_ACCESS_KEY=MINIO_ACCESS_KEY, MINIO_SECRET_KEY=MINIO_SECRET_KEY)
     if session is None:
         from fastapi import HTTPException
         raise HTTPException(status_code=503, detail="Document storage not available.")
