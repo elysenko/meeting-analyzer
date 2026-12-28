@@ -108,6 +108,7 @@ from core.required_settings import missing_message, require_settings
 from core.storage_errors import STORAGE_LIMITS, StorageProblem, plain_storage_errors, show_storage_problem
 from services.canvas_documents import CanvasFile, store_canvas_file  # noqa: E402
 from services.pdf_fast_view import save_rotated_copy, store_fast_view_copy  # noqa: E402
+from services.upload_jobs import holding, one_process_at_a_time, pick_up_abandoned  # noqa: E402
 
 
 async def init_db():
@@ -231,28 +232,7 @@ async def lifespan(app):
     await _check_service_dns()
     asyncio.create_task(_backfill_meeting_chunks())
     asyncio.create_task(_backfill_document_processing(storage_connected))
-    # Recover upload jobs that were interrupted by a previous pod restart.
-    # - 'uploading': file never reached MinIO → can't reprocess, mark failed.
-    # - 'extracting'/'transcribing'/'analyzing': file is in MinIO → re-queue.
-    try:
-        async with app.state.db_pool.acquire() as _conn:
-            failed_status = await _conn.execute(
-                "UPDATE upload_jobs SET status='failed', error='Upload interrupted by server restart — please re-upload.', updated_at=NOW() "
-                "WHERE status='uploading'"
-            )
-            requeued_status = await _conn.execute(
-                "UPDATE upload_jobs SET status='queued', updated_at=NOW() "
-                "WHERE status IN ('extracting', 'transcribing', 'analyzing')"
-            )
-        # asyncpg returns "UPDATE N" strings; parse the count for logging
-        failed_n = int(failed_status.split()[-1]) if failed_status else 0
-        requeued_n = int(requeued_status.split()[-1]) if requeued_status else 0
-        if failed_n:
-            logger.info("Startup recovery: %d interrupted upload(s) marked failed", failed_n)
-        if requeued_n:
-            logger.info("Startup recovery: %d in-progress job(s) re-queued for reprocessing", requeued_n)
-    except Exception as _exc:
-        logger.warning("Startup job recovery failed: %s", _exc)
+    asyncio.create_task(pick_up_abandoned(app.state.db_pool))
     asyncio.create_task(_upload_job_worker(storage_connected))
     from routers.calendar_sync import background_ical_sync  # noqa: PLC0415
     asyncio.create_task(background_ical_sync(app))
@@ -9421,7 +9401,7 @@ async def _upload_job_worker(storage_connected: asyncio.Task[None]) -> None:
                         status, error, meeting_id, job_id,
                     )
 
-            with tempfile.TemporaryDirectory() as tmpdir:
+            with holding(app.state.db_pool, job_id), tempfile.TemporaryDirectory() as tmpdir:
                 ext = os.path.splitext(filename)[1] or ".mp4"
                 input_path = os.path.join(tmpdir, f"input{ext}")
                 audio_path = os.path.join(tmpdir, "audio.wav")
@@ -9563,19 +9543,22 @@ async def _upload_job_worker(storage_connected: asyncio.Task[None]) -> None:
                             _current_job_id,
                         )
                 except Exception:
-                    pass  # best-effort; job will be re-queued on next pod restart
+                    pass  # best-effort; pick_up_abandoned queues it again
             await asyncio.sleep(5)
 
 
 async def _backfill_document_processing(storage_connected: asyncio.Task[None]) -> None:
-    """Resume incomplete document processing after restart.
+    """Finish the documents a restart left incomplete, without two processes working on the same ones."""
+    async with one_process_at_a_time(app.state.db_pool, "documents with text"):
+        await _finish_documents_with_text()
+    await storage_connected
+    async with one_process_at_a_time(app.state.db_pool, "documents without text"):
+        await _read_stored_documents()
+    logger.info("Document processing backfill complete")
 
-    Covers three failure cases:
-    - Case 2: extracted_text exists but no chunks yet
-    - Case 3: chunks exist but no executive_summary/analysis
-    - Case 1: extraction never completed (file in MinIO but no extracted_text)
-    """
-    # --- Case 2: extracted but not chunked ---
+
+async def _finish_documents_with_text() -> None:
+    """Add the search entries and summaries that are missing for documents whose text is already on record."""
     async with app.state.db_pool.acquire() as conn:
         unchunked = await conn.fetch(
             """
@@ -9596,7 +9579,6 @@ async def _backfill_document_processing(storage_connected: asyncio.Task[None]) -
             except Exception as exc:
                 logger.warning("Document chunk backfill failed for doc %s: %s", row["id"], exc)
 
-    # --- Case 3: chunked but not analyzed ---
     async with app.state.db_pool.acquire() as conn:
         unanalyzed = await conn.fetch(
             """
@@ -9619,7 +9601,9 @@ async def _backfill_document_processing(storage_connected: asyncio.Task[None]) -
             except Exception as exc:
                 logger.warning("Document analysis backfill failed for doc %s: %s", row["id"], exc)
 
-    # --- Case 1: extraction never completed (uploaded docs with MinIO object) ---
+
+async def _read_stored_documents() -> None:
+    """Read the text of stored documents that have none on record yet."""
     async with app.state.db_pool.acquire() as conn:
         unextracted = await conn.fetch(
             """
@@ -9632,7 +9616,6 @@ async def _backfill_document_processing(storage_connected: asyncio.Task[None]) -
         )
     if unextracted:
         logger.info("Backfilling document extraction: %d documents to re-extract from storage", len(unextracted))
-        await storage_connected
         for row in unextracted:
             try:
                 async with _get_minio_client() as client:
@@ -9660,8 +9643,6 @@ async def _backfill_document_processing(storage_connected: asyncio.Task[None]) -
             "re-extracted at startup (no OAuth token). They will be processed on next Drive sync.",
             drive_stuck,
         )
-
-    logger.info("Document processing backfill complete")
 
 
 async def _run_office_ocr_backfill() -> None:
@@ -11885,8 +11866,9 @@ async def analyze_async(
             minio_key, job_id,
         )
 
-    async with _get_minio_client() as s3:
-        await s3.put_object(Bucket=MINIO_BUCKET, Key=minio_key, Body=contents)
+    with holding(app.state.db_pool, job_id):
+        async with _get_minio_client() as s3:
+            await s3.put_object(Bucket=MINIO_BUCKET, Key=minio_key, Body=contents)
 
     # File is safely in MinIO — only now mark the job as queued so the worker
     # cannot pick it up before the file exists (race condition prevention).
