@@ -33,6 +33,7 @@ from config import (
 )
 from services.embeddings import embed_texts
 from services.pdf_fast_view import store_fast_view_copy
+from services.pdf_rebuild import DamagedPdf, linearize_or_keep_sync, linearize_pdf_sync
 from services.text_svc import _excerpt_text
 
 logger = logging.getLogger("meeting-analyzer")
@@ -715,61 +716,6 @@ _OFFICE_MIMES = {
 }
 
 
-def linearize_pdf_sync(data: bytes) -> bytes:
-    """Return a linearized (Fast Web View) copy of a PDF."""
-    try:
-        import pikepdf  # noqa: PLC0415
-
-        with pikepdf.open(io.BytesIO(data)) as pdf:
-            for page in pdf.pages:
-                rotate = int(page.get("/Rotate", 0)) % 360
-                if rotate != 0:
-                    page.rotate(rotate, relative=False)
-            out = io.BytesIO()
-            pdf.save(out, linearize=True)
-            result = out.getvalue()
-        return result if result else data
-    except Exception as exc:
-        logger.warning("PDF linearization skipped: %s", exc)
-        return data
-
-
-def rotate_pdf_pages_sync(
-    data: bytes,
-    degrees: int,
-    landscape_only: bool = True,
-    page_indices: list[int] | None = None,
-) -> bytes:
-    """Rotate pages in a PDF and return re-linearized bytes."""
-    try:
-        import pikepdf  # noqa: PLC0415
-
-        with pikepdf.open(io.BytesIO(data)) as pdf:
-            n = len(pdf.pages)
-            targets = page_indices if page_indices is not None else list(range(n))
-            for i in targets:
-                if i < 0 or i >= n:
-                    continue
-                page = pdf.pages[i]
-                if landscape_only:
-                    mb = page.MediaBox
-                    w = float(mb[2]) - float(mb[0])
-                    h = float(mb[3]) - float(mb[1])
-                    existing = int(page.get("/Rotate", 0)) % 360
-                    if existing in (90, 270):
-                        w, h = h, w
-                    if w <= h:
-                        continue
-                page.rotate(degrees, relative=True)
-            out = io.BytesIO()
-            pdf.save(out, linearize=True)
-            result = out.getvalue()
-        return result if result else data
-    except Exception as exc:
-        logger.warning("PDF rotation failed: %s", exc)
-        return data
-
-
 def convert_to_pdf_sync(data: bytes, filename: str) -> bytes | None:
     """Convert an Office document to PDF using LibreOffice. Returns PDF bytes or None."""
     ext = os.path.splitext(filename.lower())[1] or ".bin"
@@ -813,6 +759,7 @@ async def extract_and_store(pool, minio_session, doc_id: int, workspace_id: int,
     )
     from services.storage import get_minio_client  # noqa: PLC0415
 
+    is_damaged = False
     try:
         is_image = mime_type and mime_type.startswith("image/")
         is_pdf = (mime_type or "").lower() == "application/pdf" or filename.lower().endswith(".pdf")
@@ -820,11 +767,14 @@ async def extract_and_store(pool, minio_session, doc_id: int, workspace_id: int,
         if is_pdf and not is_image:
             try:
                 lin_data = await asyncio.to_thread(linearize_pdf_sync, data)
-                if lin_data and lin_data != data:
+                if lin_data != data:
                     await store_fast_view_copy(
                         pool, lambda: get_minio_client(minio_session), MINIO_BUCKET, doc_id, workspace_id, filename, lin_data,
                     )
                     data = lin_data  # use linearized copy for text extraction too
+            except DamagedPdf as exc:
+                is_damaged = True
+                logger.warning("Doc %d looks damaged and is shown as uploaded: %s", doc_id, exc)
             except Exception as exc:
                 logger.warning("PDF linearization step failed for doc %d: %s", doc_id, exc)
 
@@ -835,7 +785,7 @@ async def extract_and_store(pool, minio_session, doc_id: int, workspace_id: int,
                 raw_pdf = await asyncio.to_thread(convert_to_pdf_sync, data, filename)
                 if raw_pdf:
                     preview_pdf_bytes = raw_pdf
-                    lin_pdf = await asyncio.to_thread(linearize_pdf_sync, raw_pdf)
+                    lin_pdf = await asyncio.to_thread(linearize_or_keep_sync, raw_pdf)
                     pdf_key = f"workspaces/{workspace_id}/previews/{uuid.uuid4()}_{os.path.splitext(filename)[0]}.pdf"
                     async with get_minio_client(minio_session) as client:
                         await client.put_object(
@@ -865,10 +815,11 @@ async def extract_and_store(pool, minio_session, doc_id: int, workspace_id: int,
             extracted = extracted.replace("\x00", "")
         async with pool.acquire() as conn:
             await conn.execute(
-                "UPDATE documents SET extracted_text = $1, tables_json = $2::jsonb WHERE id = $3",
+                "UPDATE documents SET extracted_text = $1, tables_json = $2::jsonb, is_damaged = $4 WHERE id = $3",
                 extracted,
                 json.dumps(tables),
                 doc_id,
+                is_damaged,
             )
         await replace_document_chunks(pool, doc_id, workspace_id, extracted)
         logger.info("Text extraction complete for doc %d: %s chars", doc_id, len(extracted) if extracted else 0)
