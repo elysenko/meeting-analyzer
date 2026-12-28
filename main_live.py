@@ -227,10 +227,10 @@ async def lifespan(app):
     await init_db()
     app.state.llm_runner_service = create_llm_runner_service(LLM_RUNNER_URL)
     app.state.minio_client = None  # routes read this before the first attempt has finished
-    asyncio.create_task(_connect_storage())
+    storage_connected = asyncio.create_task(_connect_storage())
     await _check_service_dns()
     asyncio.create_task(_backfill_meeting_chunks())
-    asyncio.create_task(_backfill_document_processing())
+    asyncio.create_task(_backfill_document_processing(storage_connected))
     # Recover upload jobs that were interrupted by a previous pod restart.
     # - 'uploading': file never reached MinIO → can't reprocess, mark failed.
     # - 'extracting'/'transcribing'/'analyzing': file is in MinIO → re-queue.
@@ -253,7 +253,7 @@ async def lifespan(app):
             logger.info("Startup recovery: %d in-progress job(s) re-queued for reprocessing", requeued_n)
     except Exception as _exc:
         logger.warning("Startup job recovery failed: %s", _exc)
-    asyncio.create_task(_upload_job_worker())
+    asyncio.create_task(_upload_job_worker(storage_connected))
     from routers.calendar_sync import background_ical_sync  # noqa: PLC0415
     asyncio.create_task(background_ical_sync(app))
     # Pre-warm Keycloak OIDC metadata with internal endpoint URLs.
@@ -9377,8 +9377,9 @@ async def _backfill_meeting_chunks() -> None:
     logger.info("Meeting chunk backfill complete")
 
 
-async def _upload_job_worker() -> None:
-    """Process upload_jobs rows in the background, one at a time."""
+async def _upload_job_worker(storage_connected: asyncio.Task[None]) -> None:
+    """Process upload_jobs rows in the background, one at a time, once storage has answered."""
+    await storage_connected
     logger.info("Upload job worker started")
     _current_job_id: int | None = None
     while True:
@@ -9433,7 +9434,11 @@ async def _upload_job_worker() -> None:
                         f.write(body)
                 except Exception as e:
                     logger.error("Job %d: MinIO download failed: %s", job_id, e)
-                    await _set_status("failed", f"Download failed: {e}")
+                    if isinstance(e, StorageProblem) and e.status_code == 503:
+                        await _set_status("queued")  # storage is off, not the recording's fault: try again later
+                        await asyncio.sleep(60)
+                    else:
+                        await _set_status("failed", f"Download failed: {e}")
                     continue
 
                 # Extract audio
@@ -9561,7 +9566,7 @@ async def _upload_job_worker() -> None:
             await asyncio.sleep(5)
 
 
-async def _backfill_document_processing() -> None:
+async def _backfill_document_processing(storage_connected: asyncio.Task[None]) -> None:
     """Resume incomplete document processing after restart.
 
     Covers three failure cases:
@@ -9623,6 +9628,7 @@ async def _backfill_document_processing() -> None:
         )
     if unextracted:
         logger.info("Backfilling document extraction: %d documents to re-extract from storage", len(unextracted))
+        await storage_connected
         for row in unextracted:
             try:
                 async with _get_minio_client() as client:

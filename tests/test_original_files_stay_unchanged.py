@@ -111,7 +111,7 @@ class OriginalFiles(unittest.TestCase):
         )
 
     def start_up(self):
-        asyncio.run(self.app()["_backfill_document_processing"]())
+        asyncio.run(self.app()["_backfill_document_processing"](nothing()))
 
     def check_copy_is_separate(self):
         self.assertEqual(self.storage.files[ORIGINAL_KEY], ORIGINAL)
