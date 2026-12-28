@@ -1858,19 +1858,11 @@ async def drive_import_files(request: Request, workspace_id: int, body: dict):
                 # Store in MinIO and create document record (reuse existing upload pipeline)
                 object_key = f"drive-imports/{workspace_id}/{file_id}/{filename}"
                 try:
-                    from aiobotocore.session import get_session as get_aio_session
-                    session = get_aio_session()
-                    require_settings("Document storage is off for now.", MINIO_ACCESS_KEY=MINIO_ACCESS_KEY, MINIO_SECRET_KEY=MINIO_SECRET_KEY)
-                    async with session.create_client(
-                        "s3",
-                        endpoint_url=f"http://{MINIO_ENDPOINT}",
-                        aws_access_key_id=MINIO_ACCESS_KEY,
-                        aws_secret_access_key=MINIO_SECRET_KEY,
-                    ) as s3:
+                    async with _get_minio_client() as s3:
                         await s3.put_object(Bucket=MINIO_BUCKET, Key=object_key, Body=file_bytes)
-                except Exception as s3_exc:
-                    logger.warning("MinIO upload failed for %s: %s", filename, s3_exc)
-                    object_key = None
+                except HTTPException as problem:
+                    errors.append({"file_id": file_id, "name": filename, "error": problem.detail})
+                    continue
 
                 # Insert document record
                 async with app.state.db_pool.acquire() as conn:

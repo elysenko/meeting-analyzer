@@ -8099,6 +8099,14 @@ document.getElementById('libraryUploadBtn').addEventListener('click', function()
   document.getElementById('libraryFileInput').click();
 });
 /* Google Drive button: connect or browse */
+function driveImportMessage(result) {
+  if (result.detail) return 'Import failed. ' + result.detail;
+  var lines = ['Imported ' + (result.imported || []).length + ' file(s).'];
+  (result.errors || []).forEach(function(e) {
+    lines.push((e.name || 'One file') + ' was not saved. ' + e.error);
+  });
+  return lines.join('\n');
+}
 document.getElementById('libraryDriveBtn').addEventListener('click', async function() {
   var btn = this;
   var textEl = document.getElementById('libraryDriveBtnText');
@@ -8221,7 +8229,7 @@ document.getElementById('libraryDriveBtn').addEventListener('click', async funct
           });
           var result = await importResp.json();
           overlay.remove();
-          alert('Imported ' + (result.imported || []).length + ' file(s).' + ((result.errors || []).length ? ' ' + result.errors.length + ' failed.' : ''));
+          alert(driveImportMessage(result));
           loadLibrary();
         } catch (e) { alert('Import failed.'); overlay.remove(); }
       });
@@ -15097,13 +15105,8 @@ document.getElementById('driveImportBtn').addEventListener('click', async functi
         });
         var result = await importResp.json();
         overlay.remove();
-        if (result.imported && result.imported.length) {
-          alert('Imported ' + result.imported.length + ' file(s) successfully.' +
-            (result.errors.length ? ' ' + result.errors.length + ' failed.' : ''));
-          loadDocuments();
-        } else if (result.errors && result.errors.length) {
-          alert('Import failed: ' + result.errors.map(function(e) { return e.error; }).join(', '));
-        }
+        alert(driveImportMessage(result));
+        loadDocuments();
       } catch (importErr) {
         alert('Import failed: ' + (importErr.message || 'Unknown error'));
         overlay.remove();
