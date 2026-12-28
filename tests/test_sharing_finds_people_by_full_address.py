@@ -17,16 +17,20 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 ROUTES = ("search_users", "add_workspace_share", "library_share", "_get_keycloak_admin_token")
 # Ann owns workspace 1 and document 1. An older row also claims Bob's address. Kim signed in without an address.
+# Nobody ever signed in as typed-1 or typed-2: sharing used to add such rows, with one time in both columns.
 DATA = """
-CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT, name TEXT, last_login_at TEXT);
+CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT, name TEXT, last_login_at TEXT, created_at TEXT);
 CREATE TABLE workspaces (id INTEGER, user_id TEXT);
 CREATE TABLE workspace_shares (workspace_id INTEGER, user_id TEXT, UNIQUE (workspace_id, user_id));
 CREATE TABLE documents (id INTEGER, user_id TEXT);
 CREATE TABLE content_shares (content_type TEXT, content_id INTEGER, owner_user_id TEXT, shared_with_user_id TEXT,
     permission TEXT, shared_at TEXT, UNIQUE (content_type, content_id, shared_with_user_id));
-INSERT INTO users VALUES ('ann', 'ann@example.com', 'Ann Lee', '2026-12-20'),
-    ('older', 'bob@example.com', 'Not Bob', '2026-01-01'), ('bob', 'Bob@Example.com', 'Bob Ray', '2026-12-21'),
-    ('kim', '', 'Kim', '2026-12-22');
+INSERT INTO users VALUES ('ann', 'ann@example.com', 'Ann Lee', '2026-12-20', '2026-01-01'),
+    ('older', 'bob@example.com', 'Not Bob', '2026-01-02', '2026-01-01'),
+    ('bob', 'Bob@Example.com', 'Bob Ray', '2026-12-21', '2026-01-01'),
+    ('kim', '', 'Kim', '2026-12-22', '2026-01-01'),
+    ('typed-1', 'bob@example.com', 'Typed Bob', '2026-12-27', '2026-12-27'),
+    ('typed-2', 'eve@example.com', 'Typed Eve', '2026-12-27', '2026-12-27');
 INSERT INTO workspaces VALUES (1, 'ann');
 INSERT INTO documents VALUES (1, 'ann');
 """
@@ -149,6 +153,14 @@ class Sharing(unittest.TestCase):
         body = {"content_type": "document", "content_id": 1, "share_with_email": "bob@example.com"}
         self.assertEqual(self.ask("library_share", body)["shared_with"]["id"], "bob")
         self.assertEqual(self.ask("library_share", {**body, "share_with_email": "bob"}), 404)
+
+    def test_a_row_nobody_signed_in_with_is_not_found(self):
+        self.assertEqual(self.ask("search_users", q="eve@example.com"), [])
+        self.assertEqual(self.share(email="eve@example.com"), 404)
+        body = {"content_type": "document", "content_id": 1, "share_with_email": "eve@example.com"}
+        self.assertEqual(self.ask("library_share", body), 404)
+        self.assertEqual(self.pool.db.execute("SELECT COUNT(*) FROM workspace_shares").fetchone()[0], 0)
+        self.assertEqual(self.pool.db.execute("SELECT COUNT(*) FROM content_shares").fetchone()[0], 0)
 
     def test_the_page_asks_for_the_full_address(self):
         page = (ROOT / "static/index.html").read_text(encoding="utf-8")
