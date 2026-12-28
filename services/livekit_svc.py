@@ -7,10 +7,12 @@ import uuid
 
 from jose import jwt
 
+from core.required_settings import require_settings
 from config import LIVEKIT_API_KEY, LIVEKIT_API_SECRET, LIVEKIT_WS_URL
 
 
 def livekit_token(claims: dict) -> str:
+    require_settings("Video calls are off for now.", LIVEKIT_API_SECRET=LIVEKIT_API_SECRET)
     return jwt.encode(claims, LIVEKIT_API_SECRET, algorithm="HS256")
 
 

@@ -35,10 +35,9 @@ PIPER_MODEL_PATH = os.getenv("PIPER_MODEL_PATH", "/models/en_US-lessac-medium.on
 # ---------------------------------------------------------------------------
 # Database
 # ---------------------------------------------------------------------------
-DATABASE_URL = os.getenv(
-    "DATABASE_URL",
-    "postgresql://analyzer:analyzer-pass-2026@analyzer-postgres:5432/analyzer",
-)
+DATABASE_URL = os.getenv("DATABASE_URL", "")
+if not DATABASE_URL.strip():
+    raise RuntimeError("Missing setting: DATABASE_URL")
 
 # ---------------------------------------------------------------------------
 # MinIO / Object Storage
@@ -49,8 +48,8 @@ DATABASE_URL = os.getenv(
 # scheme like "http://http://minio...".
 MINIO_ENDPOINT = re.sub(r"^https?://", "", os.getenv("MINIO_ENDPOINT", "minio.minio.svc.cluster.local:9000"))
 MINIO_BUCKET = os.getenv("MINIO_BUCKET", "meeting-analyzer")
-MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY", "minio-mp4reader")
-MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY", "minio-mp4reader-secret-2026")
+MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY", "")
+MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY", "")
 
 # ---------------------------------------------------------------------------
 # Keycloak OAuth2/OIDC
@@ -70,7 +69,7 @@ APP_PATH_PREFIX = os.getenv("APP_PATH_PREFIX", "")
 LIVEKIT_WS_URL = os.getenv("LIVEKIT_WS_URL", "wss://jetson-orin.desmana-truck.ts.net")
 LIVEKIT_INTERNAL_URL = os.getenv("LIVEKIT_INTERNAL_URL", "http://livekit-service.robert.svc.cluster.local:7880")
 LIVEKIT_API_KEY = os.getenv("LIVEKIT_API_KEY", "devkey")
-LIVEKIT_API_SECRET = os.getenv("LIVEKIT_API_SECRET", "secret123456789")
+LIVEKIT_API_SECRET = os.getenv("LIVEKIT_API_SECRET", "")
 
 # ---------------------------------------------------------------------------
 # Team Chat Widget (Matrix-based)

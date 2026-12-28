@@ -14387,6 +14387,11 @@ document.getElementById('livekitLoadRoomsBtn').addEventListener('click', async f
   listEl.textContent = 'Loading...';
   try {
     const resp = await fetch('/livekit/rooms');
+    if (!resp.ok) {
+      const body = await resp.json().catch(function() { return {}; });
+      listEl.textContent = body.detail || 'Failed to load rooms';
+      return;
+    }
     const data = await resp.json();
     if (!data.rooms || data.rooms.length === 0) {
       listEl.textContent = 'No active rooms';
@@ -14701,7 +14706,16 @@ async function startLiveKitCapture() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ room: roomName }),
     });
-    if (!r.ok) throw new Error('Token request failed: ' + r.status);
+    if (!r.ok) {
+      const body = await r.json().catch(function() { return {}; });
+      if (r.status === 503 && body.detail) {
+        showLiveError(body.detail);
+        micLabel.textContent = 'Click to start';
+        clearLiveActivity();
+        return;
+      }
+      throw new Error('Token request failed: ' + r.status);
+    }
     tokenData = await r.json();
   } catch (e) {
     showLiveError('Failed to get LiveKit token: ' + e.message);
