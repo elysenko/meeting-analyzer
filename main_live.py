@@ -105,7 +105,7 @@ from models import (  # noqa: E402
 
 from core.database import init_db_pool
 from core.required_settings import missing_message, require_settings
-from core.storage_errors import StorageProblem, plain_storage_errors, show_storage_problem
+from core.storage_errors import STORAGE_LIMITS, StorageProblem, plain_storage_errors, show_storage_problem
 from services.pdf_fast_view import store_fast_view_copy  # noqa: E402
 
 
@@ -143,6 +143,7 @@ async def _init_minio() -> bool:
                 aws_access_key_id=MINIO_ACCESS_KEY,
                 aws_secret_access_key=MINIO_SECRET_KEY,
                 region_name="us-east-1",
+                config=STORAGE_LIMITS,
             ) as client:
                 try:
                     await client.head_bucket(Bucket=MINIO_BUCKET)
@@ -175,21 +176,10 @@ async def _init_minio() -> bool:
     return False
 
 
-async def _minio_recovery_task() -> None:
-    """Background task: retry MinIO init every 60 s until it succeeds.
-
-    Launched only when all startup attempts fail.  Stops itself on first
-    success so it does not linger once storage is healthy.
-    """
-    while True:
+async def _connect_storage() -> None:
+    """Connect to storage in the background, trying again every minute until it works."""
+    while not await _init_minio():
         await asyncio.sleep(60)
-        if app.state.minio_client is not None:
-            return  # already recovered (e.g. by another path)
-        logger.info("MinIO recovery: retrying connection to %s …", MINIO_ENDPOINT)
-        success = await _init_minio()
-        if success:
-            logger.info("MinIO recovery: connected successfully — document storage restored")
-            return
 
 
 async def _check_service_dns() -> None:
@@ -235,9 +225,8 @@ async def _check_service_dns() -> None:
 async def lifespan(app):
     await init_db()
     app.state.llm_runner_service = create_llm_runner_service(LLM_RUNNER_URL)
-    minio_ok = await _init_minio()
-    if not minio_ok:
-        asyncio.create_task(_minio_recovery_task())
+    app.state.minio_client = None  # routes read this before the first attempt has finished
+    asyncio.create_task(_connect_storage())
     await _check_service_dns()
     asyncio.create_task(_backfill_meeting_chunks())
     asyncio.create_task(_backfill_document_processing())
@@ -12491,6 +12480,7 @@ def _get_minio_client():
         aws_access_key_id=MINIO_ACCESS_KEY,
         aws_secret_access_key=MINIO_SECRET_KEY,
         region_name="us-east-1",
+        config=STORAGE_LIMITS,
     ))
 
 
