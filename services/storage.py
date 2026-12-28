@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from config import MINIO_ENDPOINT, MINIO_BUCKET, MINIO_ACCESS_KEY, MINIO_SECRET_KEY
+from core.required_settings import require_settings
 
 logger = logging.getLogger("meeting-analyzer")
 
@@ -25,6 +26,7 @@ def get_minio_client(session):
         async with get_minio_client(request.app.state.minio_client) as s3:
             ...
     """
+    require_settings("Document storage", MINIO_ACCESS_KEY=MINIO_ACCESS_KEY, MINIO_SECRET_KEY=MINIO_SECRET_KEY)
     if session is None:
         from fastapi import HTTPException
         raise HTTPException(status_code=503, detail="Document storage not available.")

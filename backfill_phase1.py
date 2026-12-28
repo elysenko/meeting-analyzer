@@ -9,11 +9,11 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s",
                     stream=sys.stdout, force=True)
 log = logging.getLogger("bf1")
 
-DB_URL    = "postgresql://analyzer:analyzer-pass-2026@analyzer-postgres:5432/analyzer"
+DB_URL    = os.environ.get("DATABASE_URL") or sys.exit("Missing setting: DATABASE_URL")
 ENDPOINT  = f"http://{os.getenv('MINIO_ENDPOINT','minio.minio.svc.cluster.local:9000')}"
 BUCKET    = os.getenv("MINIO_BUCKET", "meeting-analyzer")
-AK        = os.getenv("MINIO_ACCESS_KEY", "2MyaV3Y29l7zcIpS")
-SK        = os.getenv("MINIO_SECRET_KEY", "CxKyR5waqrMqVa5Pb7o/YqwVUAmcTROW0Scpjk5l9Qg=")
+AK        = os.environ.get("MINIO_ACCESS_KEY") or sys.exit("Missing setting: MINIO_ACCESS_KEY")
+SK        = os.environ.get("MINIO_SECRET_KEY") or sys.exit("Missing setting: MINIO_SECRET_KEY")
 
 sys.path.insert(0, "/app")
 from document_processing import _extract_text_sync, _extract_text_pptx_hybrid_sync, _extract_tables_sync

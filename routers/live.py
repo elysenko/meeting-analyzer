@@ -24,6 +24,7 @@ from config import (
     LIVEKIT_API_KEY, LIVEKIT_API_SECRET, LIVEKIT_INTERNAL_URL,
     LIVEKIT_WS_URL, WHISPER_LIVE_URL,
 )
+from core.required_settings import require_settings
 from llm import _stream_llm_runner
 from models import AnalyzeTextRequest, LiveQARequest
 from services import chat_svc as _chat_svc
@@ -430,6 +431,7 @@ class LiveKitTokenRequest(BaseModel):
 
 
 def _livekit_token(claims: dict) -> str:
+    require_settings("Video calls", LIVEKIT_API_SECRET=LIVEKIT_API_SECRET)
     return jwt.encode(claims, LIVEKIT_API_SECRET, algorithm="HS256")
 
 

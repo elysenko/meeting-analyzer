@@ -10,7 +10,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s",
                     stream=sys.stdout, force=True)
 log = logging.getLogger("coord")
 
-DB_URL        = "postgresql://analyzer:analyzer-pass-2026@analyzer-postgres:5432/analyzer"
+DB_URL        = os.environ.get("DATABASE_URL") or sys.exit("Missing setting: DATABASE_URL")
 WORKER        = "/tmp/backfill_worker.py"
 CHUNK_TARGET  = 1400
 CHUNK_MIN     = 700
