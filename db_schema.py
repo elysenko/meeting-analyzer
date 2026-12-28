@@ -244,6 +244,10 @@ async def init_db(database_url: str) -> asyncpg.Pool:
             ADD COLUMN IF NOT EXISTS preview_pdf_key TEXT
         """)
         await conn.execute("""
+            ALTER TABLE documents
+            ADD COLUMN IF NOT EXISTS is_damaged BOOLEAN NOT NULL DEFAULT FALSE
+        """)
+        await conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_documents_workspace ON documents(workspace_id)
         """)
         await conn.execute("""
