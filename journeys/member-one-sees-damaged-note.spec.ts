@@ -115,7 +115,7 @@ test.afterEach(async ({ page }) => {
     const { data } = await ask(page, 'GET', `/workspaces/${workspace}/documents`);
     const paths = [...data.map(({ id }) => `/workspaces/${workspace}/documents/${id}`), `/workspaces/${workspace}`];
     for (const path of paths) expect((await ask(page, 'DELETE', path)).status, `${path} is removed`).toBe(200);
-    saw('Removes both PDFs and the workspace');
+    saw(`Removes the workspace. PDFs removed with it: ${data.length}`);
   }
 });
 
