@@ -20,7 +20,7 @@ from config import (  # noqa: E402 — config loads .env before any os.getenv ca
     LIVEKIT_WS_URL, LIVEKIT_INTERNAL_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET,
     TEAM_CHAT_HOMESERVER, TEAM_CHAT_TOKEN, TEAM_CHAT_USER_ID, TEAM_CHAT_ROOM_ID,
     QUICK_RESEARCH_ROOT, DEEP_RESEARCH_ROOT, LLM_RUNNER_CONFIG_PATH,
-    EMBEDDING_MODEL_NAME, EMBEDDING_DIM,
+    EMBEDDING_DIM,
     LLM_TASK_KEYS, SEARCH_USER_AGENT, DEFAULT_LLM_PREFERENCES,
     RESEARCH_TYPE_OVERLAYS, DR_REFINE_GUIDANCE_PATH, LLM_PROVIDER_LABELS,
     AGENTIC_LLM_PROVIDERS, DOCUMENT_CHUNK_TARGET_CHARS, DOCUMENT_CHUNK_MIN_CHARS,
@@ -68,28 +68,6 @@ try:
 except ImportError:
     pass
 
-_embedding_model = None
-
-
-def _get_embedding_model():
-    global _embedding_model
-    if _embedding_model is None:
-        from fastembed import TextEmbedding
-        logger.info(f"Loading embedding model: {EMBEDDING_MODEL_NAME}")
-        cache_dir = os.getenv("FASTEMBED_CACHE_PATH", "/models/fastembed")
-        _embedding_model = TextEmbedding(model_name=EMBEDDING_MODEL_NAME, cache_dir=cache_dir)
-        logger.info("Embedding model loaded")
-    return _embedding_model
-
-
-def embed_texts(texts: list[str]) -> list[list[float]]:
-    """Generate embeddings for a batch of texts using fastembed."""
-    model = _get_embedding_model()
-    embeddings = list(model.embed(texts))
-    return [e.tolist() for e in embeddings]
-
-
-
 from models import (  # noqa: E402
     WorkspaceCreate, FolderCreate, FolderUpdate, WorkspaceUpdate, WorkspaceFolderUpdate,
     LLMTaskPreference, WorkspaceLLMPreferences, ChatRequest, ChatTurnProxyRequest,
@@ -107,6 +85,7 @@ from core.database import init_db_pool
 from core.required_settings import missing_message, require_settings
 from core.storage_errors import STORAGE_LIMITS, StorageProblem, plain_storage_errors, show_storage_problem
 from services.canvas_documents import CanvasFile, store_canvas_file  # noqa: E402
+from services.embeddings import embed_texts  # noqa: E402
 from services.people import find_person_by_email  # noqa: E402
 from services.pdf_fast_view import save_rotated_copy, store_fast_view_copy  # noqa: E402
 from services.pdf_rebuild import ROTATE_REFUSED, DamagedPdf, linearize_or_keep_sync  # noqa: E402
