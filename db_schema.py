@@ -1,7 +1,13 @@
 """Database initialization and schema management for the Meeting Analyzer."""
+import json
 import logging
+from datetime import datetime, timezone
+from typing import Any
 
 import asyncpg
+
+from config import LEGACY_CHAT_SESSION_TITLE
+from services.utils import _json_default, _json_dict, _json_list
 
 logger = logging.getLogger("meeting-analyzer")
 
@@ -9,6 +15,9 @@ async def init_db(database_url: str) -> asyncpg.Pool:
     """Create connection pool and run schema migrations. Returns the pool."""
     pool = await asyncpg.create_pool(database_url, min_size=1, max_size=5)
     async with pool.acquire() as conn:
+        # Both processes start together: the second waits here, or old rows would be upgraded twice.
+        # asyncpg releases the lock when the connection goes back to the pool.
+        await conn.execute("SELECT pg_advisory_lock(hashtext('database upgrade'))")
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS meetings (
                 id SERIAL PRIMARY KEY,
