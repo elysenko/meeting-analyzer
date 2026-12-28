@@ -273,10 +273,10 @@ async def lifespan(app):
 
 app = FastAPI(title="Meeting Analyzer", lifespan=lifespan)
 
-from middleware import _StripPrefixMiddleware, auth_middleware, _sign_user_id, AUTH_EXEMPT_PREFIXES  # noqa: E402
+from middleware import SignInRequired, _sign_user_id, _StripPrefixMiddleware  # noqa: E402
 
-if APP_PATH_PREFIX:
-    app.add_middleware(_StripPrefixMiddleware, prefix=APP_PATH_PREFIX)
+# The last one added runs first: the prefix comes off, the session is read, then the sign-in is checked.
+app.add_middleware(SignInRequired)
 
 # Add session middleware for OAuth
 app.add_middleware(
@@ -286,7 +286,8 @@ app.add_middleware(
     max_age=3600 * 24,  # 24 hours
 )
 
-app.middleware("http")(auth_middleware)
+if APP_PATH_PREFIX:
+    app.add_middleware(_StripPrefixMiddleware, prefix=APP_PATH_PREFIX)
 app.add_exception_handler(StorageProblem, show_storage_problem)
 
 
@@ -569,20 +570,9 @@ async def _ensure_workspace_owner(request: Request, workspace_id: int) -> None:
         raise HTTPException(status_code=403, detail="Owner access required")
 
 
-def _ws_user_id(ws: WebSocket) -> str | None:
-    """Extract authenticated user_id from WebSocket query params."""
-    uid = ws.query_params.get("_uid")
-    sig = ws.query_params.get("_usig")
-    if uid and sig:
-        if sig == _sign_user_id(uid):
-            return uid
-    return None
-
-
 async def _ensure_ws_user_workspace(ws: WebSocket, workspace_id: int) -> None:
     """Validate workspace ownership for WebSocket connections."""
-    uid = _ws_user_id(ws)
-    await _ensure_workspace_exists(workspace_id, user_id=uid)
+    await _ensure_workspace_exists(workspace_id, user_id=ws.state.user_id)
 
 
 def _resolve_task_llm(
@@ -12641,7 +12631,7 @@ async def document_raw(doc_id: int, request: Request):
         "Content-Disposition": _content_disposition("inline", row["filename"]),
         "Content-Length": str(length),
         "Accept-Ranges": "bytes",
-        "Cache-Control": "public, max-age=3600",
+        "Cache-Control": "private, max-age=3600",
     }
     if status_code == 206:
         headers["Content-Range"] = f"bytes {start}-{end}/{total_size}"
@@ -12702,7 +12692,7 @@ async def document_preview_pdf(doc_id: int, request: Request):
         "Content-Disposition": 'inline; filename="preview.pdf"',
         "Content-Length": str(length),
         "Accept-Ranges": "bytes",
-        "Cache-Control": "public, max-age=3600",
+        "Cache-Control": "private, max-age=3600",
     }
     if status_code == 206:
         headers["Content-Range"] = f"bytes {start}-{end}/{total_size}"
