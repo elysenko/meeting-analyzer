@@ -47,6 +47,7 @@ except Exception:  # pragma: no cover - runtime dependency fallback
     py_markdown = None
 import websockets
 from authlib.integrations.starlette_client import OAuth
+from botocore.exceptions import ClientError
 from bs4 import BeautifulSoup
 from dateutil import parser as date_parser
 from fastapi import BackgroundTasks, Body, Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
@@ -146,7 +147,9 @@ async def _init_minio() -> bool:
                 try:
                     await client.head_bucket(Bucket=MINIO_BUCKET)
                     logger.info("MinIO bucket '%s' ready", MINIO_BUCKET)
-                except Exception:
+                except ClientError as exc:
+                    if exc.response.get("Error", {}).get("Code") not in ("404", "NoSuchBucket"):
+                        raise
                     await client.create_bucket(Bucket=MINIO_BUCKET)
                     logger.info("MinIO bucket '%s' created", MINIO_BUCKET)
             # Success — store the session and return
