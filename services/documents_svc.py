@@ -32,6 +32,7 @@ from config import (
     MINIO_SECRET_KEY,
 )
 from services.embeddings import embed_texts
+from services.pdf_fast_view import store_fast_view_copy
 from services.text_svc import _excerpt_text
 
 logger = logging.getLogger("meeting-analyzer")
@@ -816,17 +817,11 @@ async def extract_and_store(pool, minio_session, doc_id: int, workspace_id: int,
         if is_pdf and not is_image:
             try:
                 lin_data = await asyncio.to_thread(linearize_pdf_sync, data)
-                if lin_data and len(lin_data) > 0:
-                    async with pool.acquire() as conn:
-                        key_row = await conn.fetchrow("SELECT object_key FROM documents WHERE id = $1", doc_id)
-                    if key_row and key_row["object_key"]:
-                        async with get_minio_client(minio_session) as client:
-                            await client.put_object(
-                                Bucket=MINIO_BUCKET, Key=key_row["object_key"],
-                                Body=lin_data, ContentType="application/pdf",
-                            )
-                        logger.info("Linearized uploaded PDF for doc %d (%d -> %d bytes)", doc_id, len(data), len(lin_data))
-                        data = lin_data
+                if lin_data and lin_data != data:
+                    await store_fast_view_copy(
+                        pool, lambda: get_minio_client(minio_session), MINIO_BUCKET, doc_id, workspace_id, filename, lin_data,
+                    )
+                    data = lin_data  # use linearized copy for text extraction too
             except Exception as exc:
                 logger.warning("PDF linearization step failed for doc %d: %s", doc_id, exc)
 
