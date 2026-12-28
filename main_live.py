@@ -104,6 +104,7 @@ from models import (  # noqa: E402
 
 from core.database import init_db_pool
 from core.required_settings import missing_message, require_settings
+from core.storage_errors import StorageProblem, plain_storage_errors, show_storage_problem
 from services.pdf_fast_view import store_fast_view_copy  # noqa: E402
 
 
@@ -313,6 +314,7 @@ app.add_middleware(
 )
 
 app.middleware("http")(auth_middleware)
+app.add_exception_handler(StorageProblem, show_storage_problem)
 
 
 # Configure OAuth with Keycloak
@@ -2146,18 +2148,8 @@ async def library_upload_document(request: Request, file: UploadFile = File(...)
     object_key = f"library/{uid}/{uuid.uuid4()}_{filename}"
 
     # Store in MinIO
-    try:
-        from aiobotocore.session import get_session as get_aio_session
-        session = get_aio_session()
-        require_settings("Document storage is off for now.", MINIO_ACCESS_KEY=MINIO_ACCESS_KEY, MINIO_SECRET_KEY=MINIO_SECRET_KEY)
-        async with session.create_client(
-            "s3", endpoint_url=f"http://{MINIO_ENDPOINT}",
-            aws_access_key_id=MINIO_ACCESS_KEY, aws_secret_access_key=MINIO_SECRET_KEY,
-        ) as s3:
-            await s3.put_object(Bucket=MINIO_BUCKET, Key=object_key, Body=data)
-    except Exception as exc:
-        logger.warning("MinIO upload failed: %s", exc)
-        object_key = f"library-fallback-{uuid.uuid4()}"
+    async with _get_minio_client() as client:
+        await client.put_object(Bucket=MINIO_BUCKET, Key=object_key, Body=data)
 
     # Insert document record (no workspace)
     async with app.state.db_pool.acquire() as conn:
@@ -12498,13 +12490,13 @@ def _get_minio_client():
             "endpoint=%s bucket=%s",
             MINIO_ENDPOINT, MINIO_BUCKET,
         )
-    return app.state.minio_client.create_client(
+    return plain_storage_errors(app.state.minio_client.create_client(
         "s3",
         endpoint_url=f"http://{MINIO_ENDPOINT}",
         aws_access_key_id=MINIO_ACCESS_KEY,
         aws_secret_access_key=MINIO_SECRET_KEY,
         region_name="us-east-1",
-    )
+    ))
 
 
 async def _store_generated_document(
@@ -12636,6 +12628,10 @@ async def download_document(request: Request, workspace_id: int, doc_id: int):
     # byte, so a large export could exhaust a gunicorn worker. Mirrors the
     # chunked approach already used by the /documents/{id}/raw route.
     object_key = row["object_key"]
+
+    # Check first, so a failure is reported before the answer starts.
+    async with _get_minio_client() as client:
+        await client.head_object(Bucket=MINIO_BUCKET, Key=object_key)
 
     async def _stream():
         async with _get_minio_client() as client:
