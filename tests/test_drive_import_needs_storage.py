@@ -97,8 +97,9 @@ class DriveImport(stand_ins.StorageOff):
         self.assertEqual([d["filename"] for d in result["imported"]], ["first.pdf", "last.pdf"])
         self.assertEqual([e["name"] for e in result["errors"]], ["plan.pdf"])
         self.assertEqual(len(self.database.writes), 2)
-        self.assertEqual(storage.files, {"drive-imports/7/first/first.pdf": b"%PDF",
-                                         "drive-imports/7/last/last.pdf": b"%PDF"})
+        self.assertEqual([key.split("/")[:3] + key.split("/")[4:] for key in storage.files],
+                         [["drive-imports", "7", "first", "first.pdf"], ["drive-imports", "7", "last", "last.pdf"]])
+        self.assertEqual(set(storage.files.values()), {b"%PDF"})
 
     def test_both_import_screens_give_the_reason(self):
         page = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
