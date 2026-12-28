@@ -666,8 +666,11 @@ async def init_db(database_url: str) -> asyncpg.Pool:
         # Drive sync columns
         await conn.execute("ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS drive_folder_id TEXT")
         await conn.execute("ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS drive_folder_name TEXT")
+        await conn.execute("ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS drive_folders JSONB NOT NULL DEFAULT '[]'::jsonb")
         await conn.execute("ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS drive_last_synced_at TIMESTAMPTZ")
         await conn.execute("ALTER TABLE documents ADD COLUMN IF NOT EXISTS drive_file_id TEXT")
+        # A document from a linked Drive folder stays in Drive, so it has no storage address.
+        await conn.execute("ALTER TABLE documents ALTER COLUMN object_key DROP NOT NULL")
         await conn.execute("ALTER TABLE documents ADD COLUMN IF NOT EXISTS drive_modified_time TIMESTAMPTZ")
         await conn.execute("ALTER TABLE documents ADD COLUMN IF NOT EXISTS folder_path TEXT DEFAULT ''")
         await conn.execute("ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS drive_changes_token TEXT")
