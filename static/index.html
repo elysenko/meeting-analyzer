@@ -3267,11 +3267,11 @@
           </div>
           <div class="context-card" style="margin-top:1rem">
             <div class="label">Sharing <span class="label-line"></span></div>
-            <div class="small-note" style="margin-top:0.5rem">Share this workspace with other users. They must have logged in at least once.</div>
+            <div class="small-note" style="margin-top:0.5rem">Share this workspace by typing the other person's full email address. They must have signed in here at least once.</div>
             <div id="wsShareList" style="margin-top:0.5rem"></div>
             <div id="wsShareForm" style="display:none;margin-top:0.75rem">
               <div style="position:relative">
-                <input type="text" id="shareSearchInput" placeholder="Search by name or email..." class="plain-input" autocomplete="off" style="width:100%">
+                <input type="email" id="shareSearchInput" placeholder="Their full email address" class="plain-input" autocomplete="off" style="width:100%">
                 <div id="shareSearchResults" class="share-search-dropdown" style="display:none"></div>
               </div>
             </div>
@@ -8617,16 +8617,16 @@ document.getElementById('shareSearchInput').addEventListener('input', function()
   clearTimeout(_shareSearchTimer);
   var q = this.value.trim();
   var dropdown = document.getElementById('shareSearchResults');
-  if (q.length < 2) { dropdown.style.display = 'none'; return; }
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(q)) { dropdown.style.display = 'none'; return; }
   _shareSearchTimer = setTimeout(function() {
     fetch('/users/search?q=' + encodeURIComponent(q))
       .then(function(r) { return r.json(); })
       .then(function(users) {
         if (!users.length) {
-          dropdown.innerHTML = '<div class="share-search-item" style="cursor:default;color:var(--text-dim)">No users found</div>';
+          dropdown.innerHTML = '<div class="share-search-item" style="cursor:default;color:var(--text-dim)">Nobody with this address has signed in here yet.</div>';
         } else {
           dropdown.innerHTML = users.map(function(u) {
-            return '<div class="share-search-item" data-share-uid="' + esc(u.user_id) + '" data-share-email="' + esc(u.email) + '" data-share-name="' + esc(u.name || '') + '">' +
+            return '<div class="share-search-item" data-share-uid="' + esc(u.user_id) + '">' +
               '<div class="share-search-item-info">' +
                 '<div class="share-search-item-name">' + esc(u.name || u.email) + '</div>' +
                 '<div class="share-search-item-email">' + esc(u.email) + '</div>' +
@@ -8644,8 +8644,6 @@ document.getElementById('shareSearchResults').addEventListener('click', function
   var item = e.target.closest('[data-share-uid]');
   if (!item) return;
   var targetUid = item.dataset.shareUid;
-  var targetEmail = item.dataset.shareEmail || '';
-  var targetName = item.dataset.shareName || '';
   var status = document.getElementById('wsShareStatus');
   var input = document.getElementById('shareSearchInput');
   var dropdown = document.getElementById('shareSearchResults');
@@ -8654,7 +8652,7 @@ document.getElementById('shareSearchResults').addEventListener('click', function
   dropdown.style.display = 'none';
   fetch('/workspaces/' + currentWorkspaceId + '/shares', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ user_id: targetUid, email: targetEmail, name: targetName })
+    body: JSON.stringify({ user_id: targetUid })
   })
     .then(function(r) { if (!r.ok) return r.json().then(function(d) { throw new Error(d.detail); }); return r.json(); })
     .then(function() { input.value = ''; status.textContent = 'Shared.'; loadWorkspaceShares(); })

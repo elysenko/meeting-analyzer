@@ -107,6 +107,7 @@ from core.database import init_db_pool
 from core.required_settings import missing_message, require_settings
 from core.storage_errors import STORAGE_LIMITS, StorageProblem, plain_storage_errors, show_storage_problem
 from services.canvas_documents import CanvasFile, store_canvas_file  # noqa: E402
+from services.people import find_person_by_email  # noqa: E402
 from services.pdf_fast_view import save_rotated_copy, store_fast_view_copy  # noqa: E402
 from services.upload_jobs import holding, one_process_at_a_time, pick_up_abandoned  # noqa: E402
 
@@ -1969,7 +1970,7 @@ async def library_share(request: Request, body: dict):
 
     async with app.state.db_pool.acquire() as conn:
         # Find target user by email
-        target = await conn.fetchrow("SELECT id, name, email FROM users WHERE LOWER(email) = $1", share_with_email)
+        target = await find_person_by_email(conn, share_with_email)
         if not target:
             raise HTTPException(status_code=404, detail=f"No user found with email {share_with_email}")
         if target["id"] == uid:
@@ -3488,23 +3489,12 @@ async def list_workspace_shares(request: Request, workspace_id: int):
 @app.post("/workspaces/{workspace_id}/shares")
 async def add_workspace_share(request: Request, workspace_id: int, body: WorkspaceShareRequest):
     await _ensure_workspace_owner(request, workspace_id)
-    target_uid: str | None = None
     async with app.state.db_pool.acquire() as conn:
         if body.user_id:
-            row = await conn.fetchrow("SELECT id FROM users WHERE id = $1", body.user_id)
-            if row:
-                target_uid = row["id"]
-            else:
-                # User found in Keycloak but not in local DB — create their record
-                target_uid = body.user_id
-                await conn.execute(
-                    "INSERT INTO users (id, email, name) VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING",
-                    target_uid, body.email or "", body.name or "",
-                )
-        elif body.email:
-            row = await conn.fetchrow("SELECT id FROM users WHERE LOWER(email) = $1", body.email.strip().lower())
-            if row:
-                target_uid = row["id"]
+            target_uid = await conn.fetchval("SELECT id FROM users WHERE id = $1", body.user_id)
+        else:
+            person = await find_person_by_email(conn, body.email)
+            target_uid = person and person["id"]
         if not target_uid:
             raise HTTPException(status_code=404, detail="User not found")
         owner_uid = await conn.fetchval("SELECT user_id FROM workspaces WHERE id = $1", workspace_id)
@@ -3535,66 +3525,12 @@ async def remove_workspace_share(request: Request, workspace_id: int, target_use
 
 @app.get("/users/search")
 async def search_users(request: Request, q: str = Query(default="")):
-    """Search realm users by name or email. Tries local DB first, falls back to Keycloak admin API."""
-    uid = getattr(request.state, 'user_id', None)
-    query = q.strip()
-    if len(query) < 2:
-        return []
-    results: list[dict] = []
-    seen_ids: set[str] = set()
-    # Search local users table
+    """Find one person by their full email address. Parts of names or addresses find nobody."""
     async with app.state.db_pool.acquire() as conn:
-        rows = await conn.fetch(
-            "SELECT id, email, name FROM users WHERE (LOWER(email) LIKE $1 OR LOWER(name) LIKE $1) AND id != $2 LIMIT 10",
-            f"%{query.lower()}%", uid or "",
-        )
-        for r in rows:
-            seen_ids.add(r["id"])
-            results.append({"user_id": r["id"], "email": r["email"] or "", "name": r["name"] or ""})
-    # Search Keycloak admin API for broader realm coverage
-    try:
-        admin_token = await _get_keycloak_admin_token()
-        if admin_token:
-            async with httpx.AsyncClient(timeout=10) as client:
-                resp = await client.get(
-                    f"{KEYCLOAK_URL}/admin/realms/{KEYCLOAK_REALM}/users",
-                    params={"search": query, "max": 10},
-                    headers={"Authorization": f"Bearer {admin_token}"},
-                )
-                if resp.status_code == 200:
-                    for u in resp.json():
-                        kid = u.get("id", "")
-                        if kid and kid not in seen_ids and kid != uid:
-                            seen_ids.add(kid)
-                            results.append({
-                                "user_id": kid,
-                                "email": u.get("email", ""),
-                                "name": (u.get("firstName", "") + " " + u.get("lastName", "")).strip() or u.get("username", ""),
-                            })
-    except Exception:
-        pass  # Keycloak admin search is best-effort
-    return results[:15]
-
-
-async def _get_keycloak_admin_token() -> str | None:
-    """Get a service account token for the Keycloak admin API via client credentials grant."""
-    if not KEYCLOAK_CLIENT_SECRET:
-        return None
-    try:
-        async with httpx.AsyncClient(timeout=10) as client:
-            resp = await client.post(
-                f"{KEYCLOAK_URL}/realms/{KEYCLOAK_REALM}/protocol/openid-connect/token",
-                data={
-                    "grant_type": "client_credentials",
-                    "client_id": KEYCLOAK_CLIENT_ID,
-                    "client_secret": KEYCLOAK_CLIENT_SECRET,
-                },
-            )
-            if resp.status_code == 200:
-                return resp.json().get("access_token")
-    except Exception:
-        pass
-    return None
+        person = await find_person_by_email(conn, q)
+    if not person or person["id"] == request.state.user_id:
+        return []
+    return [{"user_id": person["id"], "email": person["email"], "name": person["name"] or ""}]
 
 
 @app.get("/folders")

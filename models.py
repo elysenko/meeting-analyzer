@@ -126,7 +126,6 @@ class MeetingMergeRequest(BaseModel):
 class WorkspaceShareRequest(BaseModel):
     email: str | None = None
     user_id: str | None = None
-    name: str | None = None
 
 
 class TodoUpdateRequest(BaseModel):
