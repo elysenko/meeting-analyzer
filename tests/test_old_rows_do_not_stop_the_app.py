@@ -34,9 +34,11 @@ class Database:
 
     def __init__(self):
         self.calls = []
+        self.connections = 0
 
     @asynccontextmanager
     async def acquire(self):
+        self.connections += 1
         yield self
 
     @asynccontextmanager
@@ -90,10 +92,11 @@ class OldRows(unittest.TestCase):
         self.assertEqual(self.database.values("UPDATE workspace_chat_messages SET chat_session_id"), [(12, 7)])
 
     def test_one_process_at_a_time_upgrades_the_database(self):
-        queries = [query for query, _ in self.database.calls]
-        self.assertEqual(queries[0], "BEGIN")
-        self.assertTrue(queries[1].startswith("SELECT pg_advisory_xact_lock("))
-        self.assertEqual(queries[-1], "COMMIT")
+        self.assertTrue(self.database.calls[0][0].startswith("SELECT pg_advisory_lock("))
+
+    def test_the_connection_that_upgrades_is_the_one_that_holds_the_lock(self):
+        # With the lock on a second connection, the upgrade carries on when that one drops, beside the next start.
+        self.assertEqual(self.database.connections, 1)
 
     def test_each_old_row_step_is_saved_whole_or_not_at_all(self):
         queries = [query for query, _ in self.database.calls]
@@ -110,7 +113,7 @@ class OldRows(unittest.TestCase):
         for query, _ in self.database.calls:
             open_transactions += (query == "BEGIN") - (query == "COMMIT")
             if query.startswith(("ALTER TABLE", "CREATE")):
-                self.assertEqual(open_transactions, 1, query)  # only the one that holds the lock
+                self.assertEqual(open_transactions, 0, query)
 
 
 if __name__ == "__main__":
