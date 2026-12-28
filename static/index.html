@@ -8415,7 +8415,9 @@ function _maskToken(t) {
 function loadTokenPool() {
   var list = document.getElementById('tokenPoolList');
   list.innerHTML = '<span class="small-note">Loading…</span>';
-  fetch('/llm/tokens').then(function(r) { return r.json(); }).then(function(data) {
+  fetch('/llm/tokens').then(function(r) {
+    return r.json().then(function(d) { if (!r.ok) throw d.detail || r.status; return d; });
+  }).then(function(data) {
     var tokens = (data && data.tokens) || [];
     if (!tokens.length) {
       list.innerHTML = '<span class="small-note" style="color:var(--text-dim)">No tokens in pool — add one below.</span>';

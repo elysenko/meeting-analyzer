@@ -61,6 +61,8 @@ KEYCLOAK_CLIENT_SECRET = os.getenv("KEYCLOAK_CLIENT_SECRET", "")
 KEYCLOAK_CALLBACK_URL = os.getenv("KEYCLOAK_CALLBACK_URL", "http://localhost:30903/auth/callback")
 KEYCLOAK_EXTERNAL_URL = os.getenv("KEYCLOAK_EXTERNAL_URL", "")
 SESSION_SECRET_KEY = os.getenv("SESSION_SECRET_KEY", "")
+# The user ids (users.id) of the administrators, separated by commas.
+ADMIN_USER_IDS = {user_id.strip() for user_id in os.getenv("ADMIN_USER_IDS", "").split(",") if user_id.strip()}
 APP_PATH_PREFIX = os.getenv("APP_PATH_PREFIX", "")
 
 # ---------------------------------------------------------------------------

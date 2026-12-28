@@ -271,7 +271,9 @@ async def lifespan(app):
         await app.state.db_pool.close()
 
 
-app = FastAPI(title="Meeting Analyzer", lifespan=lifespan)
+from access import administrator_only, check_items, check_sent  # noqa: E402
+
+app = FastAPI(title="Meeting Analyzer", lifespan=lifespan, dependencies=[Depends(check_items)])
 
 from middleware import SignInRequired, _sign_user_id, _StripPrefixMiddleware  # noqa: E402
 
@@ -3170,8 +3172,10 @@ async def auth_callback(request: Request):
                 "ON CONFLICT (id) DO UPDATE SET email = $2, name = $3, last_login_at = NOW()",
                 user_id, email, name,
             )
-            # Claim any orphaned data (user_id IS NULL) for the first user who logs in
-            orphan_count = await conn.fetchval("SELECT COUNT(*) FROM workspaces WHERE user_id IS NULL")
+            # Claim any orphaned data (user_id IS NULL) for the first user who logs in, and for nobody after that
+            orphan_count = await conn.fetchval(
+                "SELECT COUNT(*) FROM workspaces WHERE user_id IS NULL AND (SELECT COUNT(*) FROM users) = 1"
+            )
             if orphan_count and orphan_count > 0:
                 await conn.execute("UPDATE workspaces SET user_id = $1 WHERE user_id IS NULL", user_id)
                 await conn.execute("UPDATE workspace_folders SET user_id = $1 WHERE user_id IS NULL", user_id)
@@ -3271,18 +3275,18 @@ async def list_llm_models():
 
 # ---- Claude token pool proxy routes ----
 
-@app.get("/llm/tokens")
+@app.get("/llm/tokens", dependencies=[Depends(administrator_only)])
 async def list_claude_tokens():
     return await app.state.llm_runner_service.get_json("/v1/claude-tokens", timeout=10.0)
 
 
-@app.post("/llm/tokens")
+@app.post("/llm/tokens", dependencies=[Depends(administrator_only)])
 async def add_claude_token(request: Request):
     body = await request.json()
     return await app.state.llm_runner_service.post_json("/v1/claude-tokens", body, timeout=10.0)
 
 
-@app.delete("/llm/tokens/{index}")
+@app.delete("/llm/tokens/{index}", dependencies=[Depends(administrator_only)])
 async def remove_claude_token(index: int):
     return await app.state.llm_runner_service.delete_json(f"/v1/claude-tokens/{index}", timeout=10.0)
 
@@ -3292,17 +3296,18 @@ async def get_global_llm_defaults():
     return await _get_global_llm_defaults()
 
 
-@app.put("/settings/llm-defaults")
+@app.put("/settings/llm-defaults", dependencies=[Depends(administrator_only)])
 async def put_global_llm_defaults(body: WorkspaceLLMPreferences):
     return await _set_global_llm_defaults(body.model_dump())
 
 
 @app.post("/settings/llm-defaults/apply")
-async def apply_global_llm_defaults(body: ApplyLLMDefaultsRequest):
+async def apply_global_llm_defaults(request: Request, body: ApplyLLMDefaultsRequest):
     scope = (body.scope or "current").strip().lower()
     defaults = await _get_global_llm_defaults()
     async with app.state.db_pool.acquire() as conn:
         if scope == "all":
+            administrator_only(request)
             result = await conn.execute(
                 "UPDATE workspaces SET llm_preferences = $1::jsonb",
                 json.dumps(defaults),
@@ -9728,7 +9733,7 @@ async def _run_office_ocr_backfill() -> None:
     logger.info("Office OCR backfill complete")
 
 
-@app.post("/admin/backfill-office-ocr")
+@app.post("/admin/backfill-office-ocr", dependencies=[Depends(administrator_only)])
 async def admin_backfill_office_ocr(background_tasks: BackgroundTasks):
     """Trigger one-time backfill: missing previews + PPTX OCR re-extraction."""
     background_tasks.add_task(_run_office_ocr_backfill)
@@ -12581,7 +12586,6 @@ async def document_raw(doc_id: int, request: Request):
     Supports the Range header so that the browser's native PDF viewer can seek
     to arbitrary byte offsets without downloading the whole file first.  This
     dramatically improves PDF load time and page-navigation responsiveness.
-    No workspace auth (needed for Google Docs Viewer / inline iframe).
     """
     async with app.state.db_pool.acquire() as conn:
         row = await conn.fetchrow(
@@ -13790,6 +13794,7 @@ async def ws_tts_stream(ws: WebSocket):
             await ws.close()
             return
         await _ensure_ws_user_workspace(ws, workspace_id)
+        await check_sent(ws, request)
         await _get_workspace_chat_session(workspace_id, chat_session_id)
         prepared = await _prepare_chat_turn_request(
             workspace_id=workspace_id,
@@ -13887,7 +13892,7 @@ def _livekit_token(claims: dict) -> str:
     return jwt.encode(claims, LIVEKIT_API_SECRET, algorithm="HS256")
 
 
-@app.post("/livekit/token")
+@app.post("/livekit/token", dependencies=[Depends(administrator_only)])
 async def livekit_token(body: LiveKitTokenRequest):
     """Generate a LiveKit JWT for a subscriber joining a room."""
     identity = body.identity or f"listener-{uuid.uuid4().hex[:8]}"
@@ -13909,7 +13914,7 @@ async def livekit_token(body: LiveKitTokenRequest):
     return {"token": token, "url": LIVEKIT_WS_URL, "identity": identity}
 
 
-@app.get("/livekit/rooms")
+@app.get("/livekit/rooms", dependencies=[Depends(administrator_only)])
 async def livekit_rooms():
     """List active LiveKit rooms using the internal admin API."""
     now = int(_time.time())
