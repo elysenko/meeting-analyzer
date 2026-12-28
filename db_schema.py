@@ -94,13 +94,17 @@ async def init_db(database_url: str) -> asyncpg.Pool:
         await conn.execute("ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS user_id TEXT")
         await conn.execute("ALTER TABLE workspace_folders ADD COLUMN IF NOT EXISTS user_id TEXT")
         await conn.execute("ALTER TABLE meetings ADD COLUMN IF NOT EXISTS user_id TEXT")
-        for _tbl in ('workspaces', 'meetings'):
+        # Each statement is written out in full: the security scan refuses SQL built from strings.
+        for _tbl, _to_text in (
+            ('workspaces', "ALTER TABLE workspaces ALTER COLUMN user_id TYPE TEXT USING user_id::TEXT"),
+            ('meetings', "ALTER TABLE meetings ALTER COLUMN user_id TYPE TEXT USING user_id::TEXT"),
+        ):
             _col_type = await conn.fetchval(
                 "SELECT data_type FROM information_schema.columns "
                 "WHERE table_name = $1 AND column_name = 'user_id'", _tbl
             )
             if _col_type and _col_type != 'text':
-                await conn.execute(f"ALTER TABLE {_tbl} ALTER COLUMN user_id TYPE TEXT USING user_id::TEXT")
+                await conn.execute(_to_text)
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_workspaces_user_id ON workspaces(user_id)")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_workspace_folders_user_id ON workspace_folders(user_id)")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_meetings_user_id ON meetings(user_id)")
