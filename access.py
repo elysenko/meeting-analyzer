@@ -5,6 +5,7 @@ selected_document_ids, ...) and answers 404 when one of them belongs to somebody
 as it uses such names; the route itself still answers for items that no longer exist.
 """
 import re
+from contextvars import ContextVar
 
 from fastapi import HTTPException, Request
 from fastapi.requests import HTTPConnection
@@ -33,6 +34,9 @@ RULES = {
 }
 SHAREABLE = ("document", "meeting", "research")  # one by one, for reading only
 
+# Work a route starts, and an answer it streams, still know who asked. Nobody known: nothing may be read.
+_asking: ContextVar[str | None] = ContextVar("person_asking", default=None)
+
 _NAMED = re.compile(r"(?:^|_)(workspace|folder|meeting|document|doc|research|job|chat_session)_ids?$")
 _FORMS = ("multipart/form-data", "application/x-www-form-urlencoded")
 _whole_number = TypeAdapter(int)
@@ -57,10 +61,28 @@ def _numbers(value) -> set[int]:
     return numbers
 
 
-async def _must_reach(pool, user_id: str | None, kind: str, numbers: set[int], change: bool = False) -> None:
-    table, rule = RULES[kind]
+def _rule(kind: str, change: bool = False) -> str:
+    _, rule = RULES[kind]
     if kind in SHAREABLE and not change:
         rule = f"{rule} OR {_SHARED.format(kind=kind)}"
+    return rule
+
+
+async def readable(pool, kind: str, numbers) -> set[int]:
+    """Those of these numbers that point at an item the person asking may read."""
+    person, numbers = _asking.get(), {int(number) for number in numbers if number}
+    if person is None or not numbers:
+        return set()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            f"SELECT item.id FROM {RULES[kind][0]} item WHERE item.id = ANY($2::bigint[]) AND ({_rule(kind)})",
+            person, list(numbers),
+        )
+    return {row["id"] for row in rows}
+
+
+async def _must_reach(pool, user_id: str | None, kind: str, numbers: set[int], change: bool = False) -> None:
+    table, rule = RULES[kind][0], _rule(kind, change)
     places = ", ".join(f"${place}" for place in range(2, len(numbers) + 2))
     async with pool.acquire() as conn:
         # A number not given out yet could be stored now and point at somebody's item later.
@@ -93,6 +115,7 @@ async def _check(connection: HTTPConnection, fields, change: bool = False) -> No
 
 async def check_items(connection: HTTPConnection) -> None:
     """Runs before every route: the numbers in the address, after the question mark and in the message."""
+    _asking.set(getattr(connection.state, "user_id", None))
     change = connection.scope.get("method", "GET") not in ("GET", "HEAD")
     await _check(connection, [(kind_of(name), value) for name, value in connection.path_params.items()], change)
     await _check(connection, [(kind_of(name), value) for name, value in connection.query_params.multi_items()])

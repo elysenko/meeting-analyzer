@@ -11,6 +11,99 @@ from services.utils import _json_default, _json_dict, _json_list
 
 logger = logging.getLogger("meeting-analyzer")
 
+
+async def _fill_in_built_from(conn) -> None:
+    """Record what the notes and research of older Generate tasks were made from, as far as that is known."""
+    unknown = await conn.fetchval("""
+        SELECT EXISTS (SELECT 1 FROM generate_task_runs WHERE built_from IS NULL)
+            OR EXISTS (SELECT 1 FROM research_sessions rs
+                       JOIN generate_task_sessions gts
+                         ON gts.workspace_id = rs.workspace_id AND gts.todo_id = rs.linked_todo_id
+                       WHERE rs.built_from IS NULL)
+    """)
+    if not unknown:
+        return
+    runs = [dict(row) for row in await conn.fetch("""
+        SELECT gtr.id, gtr.is_stale, gtr.built_from, gtr.selected_meeting_ids, gtr.selected_document_ids,
+               gtr.selected_research_ids, gtr.related_research_ids, gtr.grounding_research_id,
+               gts.workspace_id, gts.todo_id
+        FROM generate_task_runs gtr
+        JOIN generate_task_sessions gts ON gts.id = gtr.task_id
+    """)]
+    research = {row["id"]: dict(row) for row in await conn.fetch("""
+        SELECT id, workspace_id, linked_todo_id, built_from, source_research_ids, source_document_refs
+        FROM research_sessions
+    """)}
+    runs_of: dict[tuple, list[dict[str, Any]]] = {}
+    for run in runs:
+        runs_of.setdefault((run["workspace_id"], run["todo_id"]), []).append(run)
+
+    def add(made_from: dict[str, set[int]], record: Any) -> None:
+        for kind, numbers in _json_dict(record).items():
+            made_from.setdefault(kind, set()).update(numbers)
+
+    def add_run(made_from, run, seen) -> None:
+        if run["built_from"] is not None:
+            add(made_from, run["built_from"])
+            return
+        if run["is_stale"]:
+            # Picks were changed after the notes were made. No document has number 0, so nobody may read these.
+            made_from["document"].add(0)
+        made_from["meeting"].update(_json_list(run["selected_meeting_ids"]))
+        made_from["document"].update(_json_list(run["selected_document_ids"]))
+        for number in (*_json_list(run["selected_research_ids"]), *_json_list(run["related_research_ids"]),
+                       run["grounding_research_id"]):
+            if number:
+                add_research(made_from, number, (run["workspace_id"], run["todo_id"]), seen)
+
+    def add_research(made_from, number, task, seen) -> None:
+        if number in seen:
+            return
+        seen.add(number)
+        item = research.get(number)
+        own_task = item and (item["workspace_id"], item["linked_todo_id"])
+        if item and item["built_from"] is not None:
+            add(made_from, item["built_from"])
+        elif own_task not in runs_of:
+            made_from["research"].add(number)
+        else:
+            # A task made it and may delete it, so what counts is what it was made from.
+            made_from["document"].update(
+                int(ref["document_id"]) for ref in _json_list(item["source_document_refs"])
+                if isinstance(ref, dict) and ref.get("document_id"))
+            for source in _json_list(item["source_research_ids"]):
+                add_research(made_from, source, own_task, seen)
+            if own_task != task:
+                for run in runs_of[own_task]:
+                    add_run(made_from, run, seen)
+
+    def nothing() -> dict[str, set[int]]:
+        return {"meeting": set(), "document": set(), "research": set()}
+
+    def saved(made_from: dict[str, set[int]]) -> str:
+        return json.dumps({kind: sorted(numbers) for kind, numbers in made_from.items() if numbers})
+
+    records = {}
+    for run in runs:
+        if run["built_from"] is None:
+            made_from = nothing()
+            add_run(made_from, run, set())
+            records[run["id"]] = saved(made_from)
+    for run in runs:
+        if run["id"] in records:
+            run["built_from"] = records[run["id"]]
+            await conn.execute(
+                "UPDATE generate_task_runs SET built_from = $1::jsonb WHERE id = $2", run["built_from"], run["id"])
+    for item in research.values():
+        task_runs = runs_of.get((item["workspace_id"], item["linked_todo_id"]))
+        if item["built_from"] is None and task_runs:
+            made_from = nothing()
+            for run in task_runs:
+                add(made_from, run["built_from"])
+            await conn.execute(
+                "UPDATE research_sessions SET built_from = $1::jsonb WHERE id = $2", saved(made_from), item["id"])
+
+
 async def init_db(database_url: str) -> asyncpg.Pool:
     """Create connection pool and run schema migrations. Returns the pool."""
     pool = await asyncpg.create_pool(database_url, min_size=1, max_size=5)
@@ -310,6 +403,10 @@ async def init_db(database_url: str) -> asyncpg.Pool:
             ADD COLUMN IF NOT EXISTS source_document_refs JSONB NOT NULL DEFAULT '[]'::jsonb
         """)
         await conn.execute("""
+            ALTER TABLE research_sessions
+            ADD COLUMN IF NOT EXISTS built_from JSONB
+        """)
+        await conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_research_sessions_workspace
             ON research_sessions(workspace_id, created_at DESC)
         """)
@@ -436,6 +533,10 @@ async def init_db(database_url: str) -> asyncpg.Pool:
             ADD COLUMN IF NOT EXISTS stale_flags JSONB NOT NULL DEFAULT '[]'::jsonb
         """)
         await conn.execute("""
+            ALTER TABLE generate_task_runs
+            ADD COLUMN IF NOT EXISTS built_from JSONB
+        """)
+        await conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_generate_task_runs_task
             ON generate_task_runs(task_id, run_number DESC, updated_at DESC)
         """)
@@ -529,6 +630,8 @@ async def init_db(database_url: str) -> asyncpg.Pool:
                         existing_run_id,
                         task_data["id"],
                     )
+        async with conn.transaction():
+            await _fill_in_built_from(conn)
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS workspace_chat_sessions (
                 id SERIAL PRIMARY KEY,

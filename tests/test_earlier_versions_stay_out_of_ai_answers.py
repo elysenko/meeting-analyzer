@@ -61,6 +61,11 @@ class Database(imports.Database):
         return self.run(query, args)
 
 
+async def all_readable(pool, kind, numbers):
+    """Who may read what is checked elsewhere: here everybody may read everything."""
+    return set(numbers)
+
+
 def functions(path, *names, **values):
     """Return the named functions of one of the app's files, using these values for everything else they need."""
     tree = ast.parse((stand_ins.ROOT / path).read_text(encoding="utf-8"))
@@ -71,7 +76,8 @@ def functions(path, *names, **values):
              "DOCUMENT_RETRIEVAL_LIMIT": 5, "CHAT_SYSTEM_PROMPT": "", "logger": logging.getLogger("meeting-analyzer"),
              "_excerpt_text": lambda text, size: text or "", "_esc_xml": str, "_json_list": json.loads,
              "_document_query_text": lambda text: text, "embed_texts": lambda texts: [[0.5]],
-             "_dedupe_document_refs": lambda found, limit: found, "_ensure_user_workspace": stand_ins.nothing, **values}
+             "_dedupe_document_refs": lambda found, limit: found, "_ensure_user_workspace": stand_ins.nothing,
+             "readable": all_readable, **values}
     exec(compile(tree, path, "exec"), space)
     return space
 
@@ -133,7 +139,7 @@ class EarlierVersions(imports.ImportingAgain):
             return NewDatabase()
 
         asyncpg = types.SimpleNamespace(create_pool=create_pool, Pool=object)
-        asyncio.run(functions("db_schema.py", "init_db", asyncpg=asyncpg)["init_db"]("unused"))
+        asyncio.run(functions("db_schema.py", "init_db", "_fill_in_built_from", asyncpg=asyncpg)["init_db"]("unused"))
         mark = "ADD COLUMN IF NOT EXISTS is_earlier_version BOOLEAN NOT NULL DEFAULT FALSE"
         self.assertIn("ALTER TABLE documents " + mark, statements)
 
