@@ -103,11 +103,13 @@ class OriginalFiles(unittest.TestCase):
     def app(self):
         state = types.SimpleNamespace(db_pool=self.database, minio_client=object())
         return load(
-            "main_live.py", {"_backfill_document_processing", "_extract_and_store", "delete_document"},
+            "main_live.py", {"_backfill_document_processing", "_finish_documents_with_text", "_read_stored_documents",
+                             "_extract_and_store", "delete_document"},
             app=types.SimpleNamespace(state=state), _get_minio_client=self.storage.open,
             _linearize_pdf_sync=lambda data: REBUILT, _extract_text_sync=lambda *a: None,
             _extract_tables_sync=lambda *a: [], _replace_document_chunks=nothing,
             _analyze_document_and_store=nothing, _ensure_user_workspace=nothing, Request=object,
+            one_process_at_a_time=self.storage.open,  # there is only one process here
         )
 
     def start_up(self):

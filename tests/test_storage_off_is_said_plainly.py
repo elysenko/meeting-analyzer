@@ -153,6 +153,7 @@ class StorageOff(unittest.TestCase):
             "app": types.SimpleNamespace(state=state), "asyncio": asyncio, "uuid": uuid, "mimetypes": mimetypes,
             "logger": logging.getLogger("meeting-analyzer"), "HTTPException": HTTPException, "Request": object,
             "UploadFile": object, "BackgroundTasks": object, "File": lambda *a: None, "StreamingResponse": Response,
+            "Query": lambda **k: None,
             "require_settings": lambda *a, **k: None, "_ensure_user_workspace": nothing,
             "_detect_mime": lambda name: "application/pdf", "_content_disposition": lambda *a: "",
             "_extract_text_sync": lambda *a: None, "_extract_and_store": nothing,

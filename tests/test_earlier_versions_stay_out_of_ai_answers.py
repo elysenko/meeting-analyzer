@@ -185,9 +185,10 @@ class EarlierVersions(imports.ImportingAgain):
         async def restart():
             await catch_up["_backfill_document_processing"](asyncio.create_task(stand_ins.nothing()))
 
-        catch_up = self.app(None, "_backfill_document_processing")
+        catch_up = self.app(None, "_backfill_document_processing", "_finish_documents_with_text", "_read_stored_documents")
         catch_up["app"].state = self.space["app"].state
-        catch_up.update(_replace_document_chunks=note, _analyze_document_and_store=note, _extract_and_store=note)
+        catch_up.update(_replace_document_chunks=note, _analyze_document_and_store=note, _extract_and_store=note,
+                        one_process_at_a_time=lambda *args: self.storage.open())  # there is only one process here
         for missing, change in (("search entries", "DELETE FROM document_chunks"),
                                 ("summary", "UPDATE documents SET executive_summary = NULL"),
                                 ("text", "UPDATE documents SET extracted_text = NULL")):

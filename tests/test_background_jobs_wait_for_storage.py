@@ -4,6 +4,7 @@ Run as a file: python3 tests/test_background_jobs_wait_for_storage.py. The app's
 The database, storage and other stand-ins come from the two test files imported below.
 """
 import asyncio
+import importlib
 import os
 import tempfile
 import types
@@ -19,7 +20,19 @@ ALTER TABLE documents ADD COLUMN drive_file_id TEXT;
 CREATE TABLE upload_jobs (id INTEGER PRIMARY KEY, workspace_id INTEGER, user_id TEXT, filename TEXT, minio_key TEXT,
                           status TEXT, error TEXT, meeting_id INTEGER, created_at TEXT DEFAULT '', updated_at TEXT);
 """
-RECORDING = "INSERT INTO upload_jobs (workspace_id, filename, minio_key, status) VALUES (7, 'talk.mp3', 'recording', $1)"
+RECORDING = ("INSERT INTO upload_jobs (workspace_id, filename, minio_key, status, updated_at) "
+             "VALUES (7, 'talk.mp3', 'recording', $1, '2026-12-28T08:00:00')")
+CATCH_UP = ("_backfill_document_processing", "_finish_documents_with_text", "_read_stored_documents")
+
+
+def upload_jobs(sleep):
+    """The app's own services/upload_jobs.py, sleeping the way the test wants."""
+    if not (stand_ins.ROOT / "services/upload_jobs.py").exists():
+        return {}
+    stand_ins.sys.modules.pop("services.upload_jobs", None)
+    module = importlib.import_module("services.upload_jobs")
+    module.asyncio = types.SimpleNamespace(**{**vars(asyncio), "sleep": sleep})
+    return {name: getattr(module, name) for name in ("holding", "one_process_at_a_time", "pick_up_abandoned")}
 
 
 class Database(imports.Database):
@@ -28,11 +41,17 @@ class Database(imports.Database):
     def __init__(self):
         super().__init__()
         self.sql.executescript(TABLES)
+        self.sql.create_function("THREE_MINUTES_AGO", 0, lambda: "2026-12-28T08:57:00")
+        self.places = {}
 
     def run(self, query, args):
+        query = query.replace("NOW() - INTERVAL '3 minutes'", "THREE_MINUTES_AGO()")
         return super().run(query.replace("FOR UPDATE SKIP LOCKED", ""), args)
 
     async def execute(self, query, *args):
+        if "advisory" in query:
+            place = self.places.setdefault(args, asyncio.Lock())
+            return place.release() if "unlock" in query else await place.acquire()
         self.run(query, args)
         return "UPDATE 0"
 
@@ -68,25 +87,30 @@ class WaitingForStorage(stand_ins.StorageOff):
     def setUp(self):
         super().setUp()
         self.database, self.storage, self.read_documents, self.saved = Database(), Storage(), [], []
-        self.space = self.app(None, "lifespan", "_init_minio", "_connect_storage", "_upload_job_worker",
-                              "_backfill_document_processing")
+        self.storage.files.update(recording=b"sound", notes=b"words")
+        self.space = self.process(no_wait)
+
+    def process(self, sleep):
+        """The app's code as one process of the site runs it, sleeping the way the test wants."""
+        space = self.app(None, "lifespan", "_init_minio", "_connect_storage", "_upload_job_worker", "analyze_async",
+                         *CATCH_UP)
         session = stand_ins.sys.modules["aiobotocore.session"]
         session.get_session = lambda: self.storage
         stand_ins.sys.modules["aiobotocore"].session = session
         calendar = types.ModuleType("routers.calendar_sync")
         calendar.background_ical_sync = stand_ins.nothing
         stand_ins.sys.modules.update({"routers": types.ModuleType("routers"), "routers.calendar_sync": calendar})
-        self.space.update(
-            asyncio=types.SimpleNamespace(**{**vars(asyncio), "sleep": no_wait}), os=os, tempfile=tempfile,
+        space.update(
+            asyncio=types.SimpleNamespace(**{**vars(asyncio), "sleep": sleep}), os=os, tempfile=tempfile,
             asynccontextmanager=asynccontextmanager, datetime=datetime, timezone=timezone,
             missing_message=lambda **k: "", init_db=stand_ins.nothing, create_llm_runner_service=lambda url: None,
             _check_service_dns=stand_ins.nothing, _backfill_meeting_chunks=stand_ins.nothing,
             LLM_RUNNER_URL="", KEYCLOAK_URL="", KEYCLOAK_REALM="", PIPER_MODEL_PATH="/none",
             extract_audio=stand_ins.nothing, transcribe=self.transcribe, analyze_with_llm=self.analyze,
-            save_meeting=self.save_meeting, _extract_and_store=self.read_document,
+            save_meeting=self.save_meeting, _extract_and_store=self.read_document, **upload_jobs(sleep),
         )
-        self.space["lifespan"] = asynccontextmanager(self.space["lifespan"])
-        self.storage.files.update(recording=b"sound", notes=b"words")
+        space["lifespan"] = asynccontextmanager(space["lifespan"])
+        return space
 
     async def transcribe(self, path):
         return "Hello"
