@@ -14,6 +14,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from access import readable
 from config import (
     APP_PATH_PREFIX,
     CHAT_SESSION_TITLE_LIMIT,
@@ -475,7 +476,7 @@ async def retrieve_research_evidence(
     from services.embeddings import embed_texts  # noqa: PLC0415
     from services.documents_svc import _document_query_text  # noqa: PLC0415
 
-    rid_list = [int(item) for item in research_ids if item]
+    rid_list = list(await readable(pool, "research", research_ids))
     if not rid_list:
         return []
     async with pool.acquire() as conn:

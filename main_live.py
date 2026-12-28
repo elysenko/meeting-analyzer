@@ -275,7 +275,8 @@ async def lifespan(app):
         await app.state.db_pool.close()
 
 
-from access import administrator_only, check_items, check_sent  # noqa: E402
+from access import administrator_only, check_items, check_sent, readable  # noqa: E402
+from services import saved_tasks  # noqa: E402
 
 app = FastAPI(title="Meeting Analyzer", lifespan=lifespan, dependencies=[Depends(check_items)])
 
@@ -4247,6 +4248,7 @@ async def _run_generate_task_question_research(
         status="running",
         linked_todo_id=session["todo"]["id"],
         source_research_ids=prior_ids,
+        built_from=session["sources"],
     )
     yield json.dumps({"research_id": research_id, "status": f'Researching "{question.get("label") or question.get("key")}"...'}) + "\n"
     prior_research: list[dict[str, Any]] = []
@@ -4318,6 +4320,7 @@ async def _run_generate_task_question_research(
             refinement=result.get("refinement"),
             source_research_ids=result.get("source_research_ids") or prior_ids,
             source_document_refs=result.get("source_document_refs") or document_evidence,
+            built_from=session["sources"],
         )
         updated_research_ids = list(dict.fromkeys((session.get("selected_research_ids") or []) + [research_id]))
         question_meta = {
@@ -4349,6 +4352,7 @@ async def _run_generate_task_question_research(
                 answer_meta=_build_generate_answer_meta_patch(autofill, "quick_research", research_id=research_id),
                 current_step="intake",
             ),
+            built_from=session["sources"],
         )
         if meta.get("warning"):
             yield json.dumps({"warning": meta["warning"]}) + "\n"
@@ -4361,7 +4365,7 @@ async def _run_generate_task_question_research(
                 "autofill_answers": autofill,
                 "answer_evidence": answer_evidence,
                 "conflicts": conflicts,
-                "session": updated,
+                "session": saved_tasks.for_page(updated),
             }
         })
     except Exception as exc:
@@ -4450,6 +4454,7 @@ async def _run_generate_task_question_chat(
             status="running",
             linked_todo_id=session["todo"]["id"],
             source_research_ids=prior_ids,
+            built_from=session["sources"],
         )
         prior_research_chat: list[dict[str, Any]] = []
         if prior_ids:
@@ -4488,6 +4493,7 @@ async def _run_generate_task_question_chat(
                 refinement=chat_qr_result.get("refinement"),
                 source_research_ids=chat_qr_result.get("source_research_ids") or prior_ids,
                 source_document_refs=chat_qr_result.get("source_document_refs") or document_evidence,
+                built_from=session["sources"],
             )
             research_result = chat_qr_result
         except Exception as exc:
@@ -4585,13 +4591,14 @@ async def _run_generate_task_question_chat(
             question_research=question_research_update,
             current_step="intake",
         ),
+        built_from=session["sources"],
     )
     yield _json_line({
         "result": {
             "assistant_message": assistant_message,
             "answer": str(new_answer).strip() if new_answer is not None and str(new_answer).strip() else None,
             "question_key": question_key,
-            "session": updated_chat,
+            "session": saved_tasks.for_page(updated_chat),
         }
     })
 
@@ -4636,6 +4643,7 @@ async def _run_generate_task_research_stream(
             error=None,
             source_research_ids=session["related_research_ids"],
             source_document_refs=document_evidence,
+            built_from=session["sources"],
         )
         gtr_progress_queue: asyncio.Queue[str] = asyncio.Queue()
 
@@ -4673,6 +4681,7 @@ async def _run_generate_task_research_stream(
             llm_model=qr_meta.get("model"),
             source_research_ids=qr_result.get("source_research_ids") or session["related_research_ids"],
             source_document_refs=qr_result.get("source_document_refs") or document_evidence,
+            built_from=session["sources"],
         )
         yield json.dumps({"status": "Analyzing task context..."}) + "\n"
         config = _get_template_config(session.get("artifact_template") or "requirements")
@@ -4756,7 +4765,6 @@ Base section structure on the research findings."""
         ai_message = f"Here's a draft outline for your {template_label}. Let me know if you'd like any changes."
         if not template_draft.get("sections"):
             ai_message = f"I completed the research for your {template_label}, but had trouble structuring the outline. You can try refining below or proceed to intake."
-        gtr_chat_history = [{"role": "assistant", "content": ai_message, "ts": datetime.now(timezone.utc).isoformat()}]
         await _update_generate_task_session_row(
             workspace_id,
             task_id,
@@ -4766,21 +4774,20 @@ Base section structure on the research findings."""
                 linked_research_id=linked_research_id,
                 template_draft=template_draft,
             ),
+            built_from=session["sources"],
         )
-        async with app.state.db_pool.acquire() as conn:
-            await conn.execute(
-                "UPDATE generate_task_sessions SET template_chat_history = $1::jsonb, updated_at = NOW() WHERE id = $2",
-                json.dumps(gtr_chat_history),
-                task_id,
-            )
+        await saved_tasks.add_to_chat(app.state.db_pool, task_id, [{
+            "role": "assistant", "content": ai_message, "ts": datetime.now(timezone.utc).isoformat(),
+            "built_from": session["sources"],
+        }])
         refreshed_session = await _get_generate_task_session(workspace_id, task_id)
         yield _json_line({
             "result": {
                 "research_id": linked_research_id,
                 "template_draft": template_draft,
-                "template_chat_history": gtr_chat_history,
+                "template_chat_history": refreshed_session["template_chat_history"],
                 "ai_message": ai_message,
-                "session": refreshed_session,
+                "session": saved_tasks.for_page(refreshed_session),
             }
         })
     except Exception as exc:
@@ -6367,13 +6374,15 @@ async def _create_research_session(
     linked_todo_id: str | None = None,
     source_research_ids: list[int] | None = None,
     source_document_refs: list[dict[str, Any]] | None = None,
+    built_from: dict[str, list[int]] | None = None,
 ) -> int:
     async with app.state.db_pool.acquire() as conn:
         row = await conn.fetchrow(
             """INSERT INTO research_sessions (
-                    workspace_id, title, topic, mode, research_type, status, linked_todo_id, source_research_ids, source_document_refs
+                    workspace_id, title, topic, mode, research_type, status, linked_todo_id, source_research_ids, source_document_refs,
+                    built_from
                )
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10::jsonb)
                RETURNING id""",
             workspace_id,
             title or topic[:120],
@@ -6384,6 +6393,7 @@ async def _create_research_session(
             linked_todo_id,
             json.dumps(source_research_ids or []),
             json.dumps(source_document_refs or []),
+            json.dumps(built_from) if built_from is not None else None,
         )
     return row["id"]
 
@@ -6402,6 +6412,7 @@ async def _update_research_session(
     refinement: dict[str, Any] | None = None,
     source_research_ids: list[int] | None = None,
     source_document_refs: list[dict[str, Any]] | None = None,
+    built_from: dict[str, list[int]] | None = None,
 ) -> None:
     async with app.state.db_pool.acquire() as conn:
         await conn.execute(
@@ -6418,8 +6429,9 @@ async def _update_research_session(
                 refinement = COALESCE($9::jsonb, refinement),
                 source_research_ids = COALESCE($10::jsonb, source_research_ids),
                 source_document_refs = COALESCE($11::jsonb, source_document_refs),
+                built_from = COALESCE($12::jsonb, built_from),
                 updated_at = NOW()
-            WHERE id = $12
+            WHERE id = $13
             """,
             title,
             summary,
@@ -6432,6 +6444,7 @@ async def _update_research_session(
             json.dumps(refinement) if refinement is not None else None,
             json.dumps(source_research_ids) if source_research_ids is not None else None,
             json.dumps(source_document_refs) if source_document_refs is not None else None,
+            json.dumps(built_from) if built_from is not None else None,
             research_id,
         )
 
@@ -7462,8 +7475,11 @@ async def _suggest_related_research_sessions(
             workspace_id,
             exclude_research_id,
         )
+    allowed = await saved_tasks.allowed_research(app.state.db_pool, [row["id"] for row in rows])
     ranked = []
     for row in rows:
+        if row["id"] not in allowed:
+            continue
         data = _serialize_research_row(row)
         data["score"] = _score_term_overlap(topic, f'{data.get("title") or ""} {data.get("topic") or ""} {data.get("summary") or ""}')
         ranked.append(data)
@@ -7490,6 +7506,7 @@ async def _ensure_task_linked_research_session(
         status="draft",
         linked_todo_id=todo["id"],
         source_research_ids=related_research_ids or [],
+        built_from={},
     )
 
 
@@ -8041,7 +8058,7 @@ async def _clone_generate_run_research_session(
         source_row = await conn.fetchrow(
             """
             SELECT id, title, topic, mode, research_type, status, summary, content, sources,
-                   llm_provider, llm_model, error, refinement, source_research_ids, source_document_refs
+                   llm_provider, llm_model, error, refinement, source_research_ids, source_document_refs, built_from
             FROM research_sessions
             WHERE workspace_id = $1 AND id = $2
             """,
@@ -8057,6 +8074,7 @@ async def _clone_generate_run_research_session(
         else _coerce_int_list(source_data.get("source_research_ids"))
     )
     source_document_refs = _json_list(source_data.get("source_document_refs"))
+    built_from = saved_tasks.record_of(source_data["built_from"])
     cloned_research_id = await _create_research_session(
         workspace_id,
         str(source_data.get("topic") or todo["task"]),
@@ -8067,6 +8085,7 @@ async def _clone_generate_run_research_session(
         linked_todo_id=todo["id"],
         source_research_ids=resolved_related_ids,
         source_document_refs=source_document_refs,
+        built_from={"research": [source_data["id"]]} if built_from is None else built_from,
     )
     await _update_research_session(
         cloned_research_id,
@@ -8121,6 +8140,7 @@ async def _create_generate_task_run(
         answer_evidence = _json_dict(seed.get("answer_evidence"))
         question_research = _json_dict(seed.get("question_research"))
         answer_meta = _normalize_generate_answer_meta(seed.get("answer_meta"))
+        built_from = saved_tasks.record_of(seed.get("built_from"))
         current_step = str(seed.get("current_step") or "setup").strip() or "setup"
     else:
         grounding_research_id = await _ensure_task_linked_research_session(workspace_id, todo, related_ids)
@@ -8131,6 +8151,7 @@ async def _create_generate_task_run(
         answer_evidence = {}
         question_research = {}
         answer_meta = {}
+        built_from = {}
         current_step = "setup"
     initial_title = (seed.get("title") or f'{config["label"]}: {todo["task"][:80]}').strip()
     async with app.state.db_pool.acquire() as conn:
@@ -8146,7 +8167,7 @@ async def _create_generate_task_run(
                 selected_research_ids, selected_todo_ids, selected_todo_people,
                 related_research_ids, grounding_research_id, question_plan, grounding_pack, template_draft,
                 answers, answer_evidence, question_research, answer_meta,
-                prompt, current_step, latest_document_id, status, is_stale, stale_flags
+                prompt, current_step, latest_document_id, status, is_stale, stale_flags, built_from
             )
             VALUES (
                 $1, $2, $3, $4, $5,
@@ -8154,7 +8175,7 @@ async def _create_generate_task_run(
                 $10::jsonb, $11::jsonb, $12::jsonb,
                 $13::jsonb, $14, $15::jsonb, $16::jsonb, $17::jsonb,
                 $18::jsonb, $19::jsonb, $20::jsonb, $21::jsonb,
-                $22, $23, NULL, 'draft', FALSE, '[]'::jsonb
+                $22, $23, NULL, 'draft', FALSE, '[]'::jsonb, $24::jsonb
             )
             RETURNING *
             """,
@@ -8181,6 +8202,7 @@ async def _create_generate_task_run(
             json.dumps(answer_meta, default=_json_default),
             seed.get("prompt"),
             current_step,
+            None if built_from is None else json.dumps(built_from),
         )
         await _sync_generate_task_snapshot_from_run(task_data["id"], run_row, conn=conn)
         return run_row
@@ -8246,6 +8268,23 @@ async def _build_generate_task_payload(
     data["task_created_at"] = task_data.get("created_at")
     data["task_updated_at"] = task_data.get("updated_at")
     todo = await _get_workspace_todo_item_by_id(workspace_id, data["todo_id"])
+    async with app.state.db_pool.acquire() as conn:
+        run_rows = await conn.fetch(
+            """
+            SELECT id, run_number, title, status, current_step, is_stale, latest_document_id, created_at, updated_at,
+                   built_from
+            FROM generate_task_runs
+            WHERE task_id = $1
+            ORDER BY run_number DESC, id DESC
+            """,
+            task_data["id"],
+        )
+    chat_lines = [line for line in _json_list(task_data.get("template_chat_history")) if isinstance(line, dict)]
+    run_records = [saved_tasks.record_of(item["built_from"]) for item in run_rows]
+    reach = await saved_tasks.reach_of(
+        app.state.db_pool, [data], [*run_records, *saved_tasks.chat_records(chat_lines)])
+    saved_tasks.leave_out(data, reach)
+    saved_tasks.show_chat(data, chat_lines, reach, run_records)
     linked_research = None
     if data.get("linked_research_id"):
         async with app.state.db_pool.acquire() as conn:
@@ -8265,7 +8304,6 @@ async def _build_generate_task_payload(
             linked_research["artifact_template"] = data["artifact_template"]
     data["todo"] = todo
     data["linked_research"] = linked_research
-    data["template_chat_history"] = _json_list(task_data.get("template_chat_history"))
     if not (data.get("template_draft") or {}).get("sections") and data.get("question_plan"):
         data["template_draft"] = await _compose_generate_template_draft(workspace_id, dict(data))
     data["available_research"] = await _suggest_related_research_sessions(
@@ -8273,16 +8311,6 @@ async def _build_generate_task_payload(
         todo["task"],
         exclude_research_id=data.get("linked_research_id"),
     )
-    async with app.state.db_pool.acquire() as conn:
-        run_rows = await conn.fetch(
-            """
-            SELECT id, run_number, title, status, current_step, is_stale, latest_document_id, created_at, updated_at
-            FROM generate_task_runs
-            WHERE task_id = $1
-            ORDER BY run_number DESC, id DESC
-            """,
-            task_data["id"],
-        )
     data["runs"] = [
         _serialize_generate_task_run_summary(
             item,
@@ -8328,6 +8356,7 @@ async def _list_generate_task_sessions(workspace_id: int) -> list[dict[str, Any]
                    gts.active_run_id,
                    COALESCE(gtr.run_number, 0) AS run_number,
                    COALESCE(gtr.is_stale, FALSE) AS is_stale,
+                   gtr.answer_meta, gtr.built_from,
                    COALESCE((SELECT COUNT(*) FROM generate_task_runs runs WHERE runs.task_id = gts.id), 0) AS run_count
             FROM generate_task_sessions gts
             LEFT JOIN generate_task_runs gtr ON gtr.id = gts.active_run_id
@@ -8337,8 +8366,10 @@ async def _list_generate_task_sessions(workspace_id: int) -> list[dict[str, Any]
             workspace_id,
         )
     sessions = []
-    for row in rows:
-        payload = _serialize_generate_task_row(row)
+    payloads = [_serialize_generate_task_row(row) for row in rows]
+    reach = await saved_tasks.reach_of(app.state.db_pool, payloads)
+    for payload in payloads:
+        payload = saved_tasks.for_page(saved_tasks.leave_out(payload, reach))
         try:
             todo = await _get_workspace_todo_item_by_id(workspace_id, payload["todo_id"])
             payload["todo_task"] = todo.get("task") or ""
@@ -8484,7 +8515,8 @@ async def _reset_generate_task_step(workspace_id: int, task_id: int, step: str) 
                    SET template_draft = '{}'::jsonb, question_plan = '[]'::jsonb,
                        grounding_pack = '{}'::jsonb, answers = '{}'::jsonb,
                        answer_evidence = '{}'::jsonb, answer_meta = '{}'::jsonb,
-                       question_research = '{}'::jsonb, current_step = 'setup', updated_at = NOW()
+                       question_research = '{}'::jsonb, built_from = '{}'::jsonb,
+                       current_step = 'setup', updated_at = NOW()
                    WHERE id = $1""",
                 run_id,
             )
@@ -8515,6 +8547,7 @@ async def _reset_generate_task_step(workspace_id: int, task_id: int, step: str) 
                 is_stale=False,
                 stale_flags=[],
             ),
+            built_from=session["sources"],
         )
     return await _get_generate_task_session(workspace_id, task_id)
 
@@ -8653,7 +8686,10 @@ async def _update_generate_task_session_row(
     workspace_id: int,
     task_id: int,
     updates: GenerateTaskUpdateRequest,
+    *,
+    built_from: dict[str, list[int]] | None = None,
 ) -> dict[str, Any]:
+    """Save changes to the active run. built_from says what the AI-made parts in them were made from."""
     task_row, active_run_row, run_count = await _fetch_generate_task_rows(workspace_id, task_id)
     if not active_run_row:
         raise HTTPException(status_code=404, detail="Active generate run not found")
@@ -8669,6 +8705,17 @@ async def _update_generate_task_session_row(
             await _sync_generate_task_snapshot_from_run(task_id, target_run_row, conn=conn)
         return await _get_generate_task_session(workspace_id, task_id)
     current = await _build_generate_task_payload(workspace_id, task_row, run_row=active_run_row, run_count=run_count)
+    # current holds only what the person asking may read; saved also has the rest, which must stay saved.
+    saved = _serialize_generate_task_row(active_run_row)
+    notes_hidden = bool(current["left_out"].get("notes"))
+    brings_notes = built_from is not None and any(getattr(updates, part) is not None for part in saved_tasks.AI_PARTS)
+    keep_hidden_notes = notes_hidden and not brings_notes
+    typed_answers = updates.answers
+    if keep_hidden_notes:
+        updates = updates.model_copy(update=dict.fromkeys(("answers", *saved_tasks.AI_PARTS)))
+    picks = {
+        field: saved_tasks.picks_to_save(field, current, saved, getattr(updates, field)) for field in saved_tasks.PICKS
+    }
     artifact_template = updates.artifact_template or current["artifact_template"]
     _get_template_config(artifact_template)
     output_type = (updates.output_type or current["output_type"] or "").strip().lower() or _default_output_for_template(artifact_template)
@@ -8756,7 +8803,7 @@ async def _update_generate_task_session_row(
             else:
                 merged_question_research[normalized_key] = value
         question_research = merged_question_research
-    should_refresh_template_draft = updates.template_draft is None and any([
+    should_refresh_template_draft = not keep_hidden_notes and updates.template_draft is None and any([
         updates.grounding_pack is not None,
         updates.question_plan is not None,
         updates.answers is not None,
@@ -8791,14 +8838,24 @@ async def _update_generate_task_session_row(
             answers=answers,
             answer_evidence=answer_evidence,
         )
+        built_from = saved_tasks.union(built_from, await saved_tasks.sources_of(app.state.db_pool, draft_session))
+    saved_record = saved_tasks.record_of(saved["built_from"])
+    if keep_hidden_notes:
+        answers, answer_meta = saved_tasks.with_typed_answers(saved, typed_answers)
+        question_plan, answer_evidence = saved["question_plan"], saved["answer_evidence"]
+        grounding_pack, template_draft = saved["grounding_pack"], saved["template_draft"]
+        question_research, built_from = saved["question_research"], saved_record
+    elif not notes_hidden:
+        built_from = saved_tasks.union(saved_record, current["sources"], built_from)
     stale_flags = _normalize_generate_stale_flags(current.get("stale_flags"))
     changed_stale_flags = _generate_run_stale_change_flags(current, updates)
+    made_so_far = saved if keep_hidden_notes else current
     if updates.is_stale is not None:
         is_stale = bool(updates.is_stale)
         stale_flags = _normalize_generate_stale_flags(updates.stale_flags if updates.stale_flags is not None else ([] if not is_stale else stale_flags))
-    elif changed_stale_flags and _generate_run_has_downstream_state(current):
+    elif changed_stale_flags and _generate_run_has_downstream_state(made_so_far):
         is_stale = True
-        stale_flags = _extend_generate_stale_flags(current, stale_flags + changed_stale_flags)
+        stale_flags = _extend_generate_stale_flags(made_so_far, stale_flags + changed_stale_flags)
     else:
         is_stale = bool(current.get("is_stale"))
         if updates.stale_flags is not None:
@@ -8834,8 +8891,9 @@ async def _update_generate_task_session_row(
                 status = $23,
                 is_stale = $24,
                 stale_flags = $25::jsonb,
+                built_from = $26::jsonb,
                 updated_at = NOW()
-            WHERE task_id = $26 AND id = $27
+            WHERE task_id = $27 AND id = $28
             RETURNING *
             """,
             updates.title if updates.title is not None else current.get("title"),
@@ -8843,13 +8901,13 @@ async def _update_generate_task_session_row(
             output_type,
             website_url,
             json.dumps(branding),
-            json.dumps(updates.selected_meeting_ids if updates.selected_meeting_ids is not None else current["selected_meeting_ids"]),
-            json.dumps(updates.selected_document_ids if updates.selected_document_ids is not None else current["selected_document_ids"]),
-            json.dumps(updates.selected_research_ids if updates.selected_research_ids is not None else current["selected_research_ids"]),
+            json.dumps(picks["selected_meeting_ids"]),
+            json.dumps(picks["selected_document_ids"]),
+            json.dumps(picks["selected_research_ids"]),
             json.dumps(updates.selected_todo_ids if updates.selected_todo_ids is not None else current["selected_todo_ids"]),
             json.dumps(updates.selected_todo_people if updates.selected_todo_people is not None else current["selected_todo_people"]),
-            json.dumps(updates.related_research_ids if updates.related_research_ids is not None else current["related_research_ids"]),
-            updates.linked_research_id if updates.linked_research_id is not None else current.get("linked_research_id"),
+            json.dumps(picks["related_research_ids"]),
+            updates.linked_research_id if updates.linked_research_id is not None else saved.get("linked_research_id"),
             json.dumps(question_plan),
             json.dumps(grounding_pack),
             json.dumps(template_draft),
@@ -8863,6 +8921,7 @@ async def _update_generate_task_session_row(
             updates.status if updates.status is not None else current.get("status"),
             is_stale,
             json.dumps(stale_flags),
+            None if built_from is None else json.dumps(built_from),
             task_id,
             active_run_row["id"],
         )
@@ -8873,7 +8932,7 @@ async def _update_generate_task_session_row(
     if updates.related_research_ids is not None and current.get("linked_research_id"):
         await _update_research_session(
             current["linked_research_id"],
-            source_research_ids=updates.related_research_ids,
+            source_research_ids=picks["related_research_ids"],
         )
     return await _get_generate_task_session(workspace_id, task_id)
 
@@ -10934,6 +10993,7 @@ async def _generate_task_answer_autofill(
             research_id = 0
         if research_id:
             question_research_ids.append(research_id)
+    question_research_ids = list(await saved_tasks.allowed_research(app.state.db_pool, question_research_ids))
     question_research_rows: dict[int, dict[str, Any]] = {}
     if question_research_ids:
         async with app.state.db_pool.acquire() as conn:
@@ -11208,6 +11268,7 @@ async def _derive_generate_run_intake(
             is_stale=False,
             stale_flags=[],
         ),
+        built_from=session["sources"],
     )
     return {
         "grounding_pack": grounding_pack,
@@ -11250,6 +11311,7 @@ async def test_intake_flow(request: Request, workspace_id: int, task_id: int):
         status="running", error=None,
         source_research_ids=session["related_research_ids"],
         source_document_refs=document_evidence,
+        built_from=session["sources"],
     )
     qr_result, qr_meta = await _run_quick_research(
         workspace_id, research_topic, "general", None,
@@ -11263,6 +11325,7 @@ async def test_intake_flow(request: Request, workspace_id: int, task_id: int):
         llm_provider=qr_meta.get("provider"), llm_model=qr_meta.get("model"),
         source_research_ids=qr_result.get("source_research_ids") or session["related_research_ids"],
         source_document_refs=qr_result.get("source_document_refs") or document_evidence,
+        built_from=session["sources"],
     )
 
     # --- Phase 2: Generate template outline ---
@@ -11339,6 +11402,7 @@ Base section structure on the research findings."""
             linked_research_id=linked_research_id,
             template_draft=template_draft,
         ),
+        built_from=session["sources"],
     )
 
     # --- Phase 3: Approve outline → derive intake (questions + autofill) ---
@@ -12696,9 +12760,11 @@ async def _build_generation_context(
     include_todo_ids: list[str] | None = None,
     include_todo_people: list[str] | None = None,
 ) -> tuple[str, bool]:
-    include_transcripts = include_transcripts or []
-    include_document_ids = include_document_ids or []
-    include_research_ids = include_research_ids or []
+    pool = app.state.db_pool
+    meeting_ids = list(await readable(pool, "meeting", meeting_ids or []))
+    include_transcripts = await readable(pool, "meeting", include_transcripts or [])
+    include_document_ids = list(await readable(pool, "document", include_document_ids or []))
+    include_research_ids = list(await readable(pool, "research", include_research_ids or []))
     include_todo_ids = [str(item).strip() for item in (include_todo_ids or []) if str(item).strip()]
     include_todo_people = [str(item).strip() for item in (include_todo_people or []) if str(item).strip()]
     total_chars = 0
@@ -12952,7 +13018,7 @@ async def _retrieve_research_evidence(
     limit: int = 6,
 ) -> list[dict[str, Any]]:
     """Retrieve relevant research chunks via vector similarity or FTS."""
-    rid_list = [int(item) for item in research_ids if item]
+    rid_list = list(await readable(app.state.db_pool, "research", research_ids))
     if not rid_list:
         return []
     async with app.state.db_pool.acquire() as conn:
