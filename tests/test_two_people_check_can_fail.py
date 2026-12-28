@@ -93,6 +93,8 @@ class App(Answering):
         app, fault = self.server, self.server.fault
         parts = urllib.parse.urlsplit(self.path)
         path, body = parts.path, self.sent()
+        if "urllib" in self.headers.get("User-Agent", ""):  # as Cloudflare does in front of the real sites
+            return self.reply(403, "error code: 1010")
         if path == "/health":
             return self.reply(200, "ok")
         if path == "/auth/login":
@@ -160,6 +162,8 @@ class App(Answering):
             numbers = list(self.server.items)
         elif not all(self.reaches(who, ASSISTANT["include_document_ids" in asked], number) for number in numbers):
             return self.reply(404)
+        if not self.server.answers:
+            return self.reply(502, {"detail": "no AI service"})
         self.reply(200, {"content": " ".join(str(self.server.items[number]["text"]) for number in numbers)})
 
     def share(self, who, method, path, body):
@@ -226,10 +230,10 @@ class TheCheck(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return server, f"http://127.0.0.1:{server.server_port}"
 
-    def run_check(self, fault="", up=200, form_site=None, visitors=("One", "Two"), **logins):
+    def run_check(self, fault="", up=200, form_site=None, visitors=("One", "Two"), answers=True, **logins):
         app, app_address = self.start(App)
         sign_in, sign_in_address = self.start(SignIn)
-        app.fault, app.sign_in = fault, sign_in_address
+        app.fault, app.sign_in, app.answers = fault, sign_in_address, answers
         app.items, app.removed, app.numbers = {}, [], itertools.count(100)
         self.script.SECONDS_TO_READ_PDF = 0
         sign_in.app, sign_in.up, sign_in.seen = app_address, up, []
@@ -299,6 +303,15 @@ class TheCheck(unittest.TestCase):
         for fault, line in (("not marked", "marked as damaged: False"), ("cut PDF turned", "turn the cut-off PDF: 200"),
                             ("cut PDF changed", "is as it was uploaded: 200")):
             self.assert_it_catches(fault, line)
+
+    def test_without_the_ai_service_only_the_answers_are_left_out(self):
+        self.assertEqual(self.run_check(answers=False), 0, self.said)
+        self.assertIn("NOT CHECKED: 6 answers", self.said)
+        self.assertIn("NOT CHECKED One asks the assistant about everything: 502", self.said)
+        self.assertNotIn("WRONG", self.said)
+        for door in ASSISTANT:
+            self.assertEqual(self.run_check(door, answers=False), 1)
+            self.assertRegex(self.said, f"WRONG .*tries to {door}, (One|Two)'s: 502")
 
     def test_it_stops_when_the_app_never_reads_the_pdf(self):
         self.assertEqual(self.run_check("never read"), 1)
