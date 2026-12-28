@@ -9148,6 +9148,7 @@ async def _ensure_document_chunks(workspace_id: int, document_ids: list[int]) ->
             WHERE d.workspace_id = $1
               AND d.id = ANY($2::int[])
               AND COALESCE(d.extracted_text, '') <> ''
+              AND NOT d.is_earlier_version
               AND NOT EXISTS (
                     SELECT 1
                     FROM document_chunks dc
@@ -9581,6 +9582,7 @@ async def _backfill_document_processing(storage_connected: asyncio.Task[None]) -
             SELECT d.id, d.workspace_id, d.extracted_text
             FROM documents d
             WHERE COALESCE(d.extracted_text, '') <> ''
+              AND NOT d.is_earlier_version
               AND NOT EXISTS (
                     SELECT 1 FROM document_chunks dc WHERE dc.document_id = d.id
                 )
@@ -9603,6 +9605,7 @@ async def _backfill_document_processing(storage_connected: asyncio.Task[None]) -
             WHERE COALESCE(d.extracted_text, '') <> ''
               AND d.executive_summary IS NULL
               AND d.analyzed_at IS NULL
+              AND NOT d.is_earlier_version
               AND EXISTS (
                     SELECT 1 FROM document_chunks dc WHERE dc.document_id = d.id
                 )
@@ -9624,6 +9627,7 @@ async def _backfill_document_processing(storage_connected: asyncio.Task[None]) -
             FROM documents d
             WHERE d.extracted_text IS NULL
               AND d.object_key IS NOT NULL
+              AND NOT d.is_earlier_version
             """
         )
     if unextracted:
@@ -9825,6 +9829,7 @@ async def _retrieve_document_evidence(
                     WHERE dc.workspace_id = $1
                       AND dc.document_id = ANY($2::int[])
                       AND dc.embedding IS NOT NULL
+                      AND NOT d.is_earlier_version
                     ORDER BY dc.embedding <=> $3
                     LIMIT $4
                     """,
@@ -9848,6 +9853,7 @@ async def _retrieve_document_evidence(
                 WHERE dc.workspace_id = $1
                   AND dc.document_id = ANY($2::int[])
                   AND dc.search_vector @@ plainto_tsquery('english', $3)
+                  AND NOT d.is_earlier_version
                 ORDER BY score DESC, dc.document_id, dc.chunk_index
                 LIMIT $4
                 """,
@@ -9882,7 +9888,7 @@ async def _retrieve_document_evidence(
             """
             SELECT id, filename, executive_summary, extracted_text, mime_type
             FROM documents
-            WHERE workspace_id = $1 AND id = ANY($2::int[])
+            WHERE workspace_id = $1 AND id = ANY($2::int[]) AND NOT is_earlier_version
             ORDER BY uploaded_at DESC
             LIMIT $3
             """,
@@ -9997,7 +10003,7 @@ async def _build_generate_question_context(workspace_id: int, session: dict[str,
     async with app.state.db_pool.acquire() as conn:
         if session["selected_document_ids"]:
             rows = await conn.fetch(
-                "SELECT filename, mime_type, executive_summary, key_takeaways, extracted_text FROM documents WHERE id = ANY($1::int[])",
+                "SELECT filename, mime_type, executive_summary, key_takeaways, extracted_text FROM documents WHERE id = ANY($1::int[]) AND NOT is_earlier_version",
                 session["selected_document_ids"],
             )
             for row in rows[:3]:
@@ -12521,6 +12527,7 @@ async def list_documents(request: Request, workspace_id: int):
             """SELECT d.id, d.filename, d.file_size, d.mime_type, d.uploaded_at, d.extracted_text,
                       d.executive_summary, d.key_takeaways, d.analyzed_at,
                       d.folder_path, d.drive_file_id, d.canvas_file_id, d.object_key, d.preview_pdf_key,
+                      d.is_earlier_version,
                       (SELECT count(*) FROM document_chunks dc WHERE dc.document_id = d.id AND dc.embedding IS NOT NULL) as embedded_chunks,
                       (SELECT count(*) FROM document_chunks dc WHERE dc.document_id = d.id) as total_chunks
                FROM documents d
@@ -12866,7 +12873,7 @@ async def _build_generation_context(
     if include_document_ids:
         async with app.state.db_pool.acquire() as conn:
             rows = await conn.fetch(
-                "SELECT filename, mime_type, executive_summary, extracted_text FROM documents WHERE id = ANY($1::int[])",
+                "SELECT filename, mime_type, executive_summary, extracted_text FROM documents WHERE id = ANY($1::int[]) AND NOT is_earlier_version",
                 include_document_ids,
             )
         doc_parts = []
@@ -13196,7 +13203,7 @@ async def _build_chat_system_prompt(
     if include_document_ids:
         async with app.state.db_pool.acquire() as conn:
             doc_rows = await conn.fetch(
-                "SELECT id, filename, executive_summary FROM documents WHERE id = ANY($1::int[])",
+                "SELECT id, filename, executive_summary FROM documents WHERE id = ANY($1::int[]) AND NOT is_earlier_version",
                 include_document_ids,
             )
         for dr in doc_rows:

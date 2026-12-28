@@ -10689,7 +10689,7 @@ async function loadGenerateSupportData() {
   const research = responses[2].ok ? await responses[2].json() : [];
   generateSupportData = {
     meetings: meetings,
-    documents: documents,
+    documents: documents.filter(function(item) { return !item.is_earlier_version; }),
     research: research.filter(function(item) { return item.status === 'completed'; })
   };
 }
@@ -14081,7 +14081,7 @@ async function loadLiveQAContext() {
   try {
     var resp2 = await fetch('/workspaces/' + currentWorkspaceId + '/documents');
     var docs = await resp2.json();
-    var withText = docs.filter(function(d) { return d.has_text; });
+    var withText = docs.filter(function(d) { return d.has_text && !d.is_earlier_version; });
     if (withText.length === 0) {
       docList.innerHTML = '<div class="empty-state" style="padding:0.3rem;font-size:0.8rem">No documents with extracted text.</div>';
     } else {
@@ -15694,7 +15694,7 @@ async function loadDocContext(sectionId, listId) {
   try {
     const resp = await fetch('/workspaces/' + currentWorkspaceId + '/documents');
     const docs = await resp.json();
-    const withText = docs.filter(function(d) { return d.has_text; });
+    const withText = docs.filter(function(d) { return d.has_text && !d.is_earlier_version; });
     if (withText.length === 0) {
       section.style.display = 'none';
       return;

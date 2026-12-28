@@ -23,7 +23,7 @@ CREATE TABLE documents (
     extracted_text TEXT, executive_summary TEXT, key_takeaways TEXT NOT NULL DEFAULT '[]', analyzed_at TIMESTAMPTZ,
     analysis_provider TEXT, analysis_model TEXT, tables_json TEXT NOT NULL DEFAULT '[]', preview_pdf_key TEXT,
     uploaded_at TIMESTAMPTZ NOT NULL DEFAULT '2026-11-02T09:00:00', canvas_file_id TEXT, canvas_modified_at TIMESTAMPTZ,
-    UNIQUE (workspace_id, canvas_file_id));
+    is_earlier_version BOOLEAN NOT NULL DEFAULT FALSE, UNIQUE (workspace_id, canvas_file_id));
 CREATE TABLE document_chunks (document_id INTEGER, content TEXT);
 CREATE TABLE user_tokens (user_id INTEGER, canvas_access_token TEXT, canvas_instance_url TEXT);
 CREATE TABLE workspaces (id INTEGER, canvas_course_id TEXT, canvas_instance_url TEXT, canvas_course_name TEXT,
