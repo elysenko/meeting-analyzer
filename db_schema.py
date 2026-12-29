@@ -427,6 +427,10 @@ async def init_db(database_url: str) -> asyncpg.Pool:
             ADD COLUMN IF NOT EXISTS built_from JSONB
         """)
         await conn.execute("""
+            ALTER TABLE research_sessions
+            ADD COLUMN IF NOT EXISTS asked_by TEXT
+        """)
+        await conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_research_sessions_workspace
             ON research_sessions(workspace_id, created_at DESC)
         """)

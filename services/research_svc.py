@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 
 from fastapi import HTTPException
 
+from access import person_asking
 from config import (
     DEEP_RESEARCH_ROOT,
     DOCUMENT_RETRIEVAL_LIMIT,
@@ -565,14 +566,19 @@ async def create_research_session(
     source_research_ids: list[int] | None = None,
     source_document_refs: list[dict[str, Any]] | None = None,
     built_from: dict[str, list[int]],
+    asked_by: str | None,
 ) -> tuple[int, dict[str, list[int]]]:
-    """Save a new item. Gives its number, and its record: built_from with that number added."""
+    """Save a new item. Gives its number, and its record: built_from with that number added.
+
+    asked_by is who typed the topic, or None when the app wrote it.
+    """
     async with pool.acquire() as conn, conn.transaction():
         row = await conn.fetchrow(
             """INSERT INTO research_sessions (
-                    workspace_id, title, topic, mode, research_type, status, linked_todo_id, source_research_ids, source_document_refs
+                    workspace_id, title, topic, mode, research_type, status, linked_todo_id, source_research_ids, source_document_refs,
+                    asked_by
                )
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10)
                RETURNING id""",
             workspace_id,
             title or topic[:120],
@@ -583,6 +589,7 @@ async def create_research_session(
             linked_todo_id,
             json.dumps(source_research_ids or []),
             json.dumps(source_document_refs or []),
+            asked_by,
         )
         record = union(built_from, {"research": [row["id"]]})
         await conn.execute(
@@ -718,17 +725,28 @@ def serialize_research_row(row: Any) -> dict[str, Any]:
     return data
 
 
+HIDDEN_TITLE = "Research, hidden because it used something you can't open"
+HIDDEN_OLDER_TITLE = "Research, hidden because we can't tell what it was based on"
+
+
 async def hide_closed_research(pool, items: list[dict[str, Any]]) -> None:
-    """Empty the items the person asking may not read. Every item needs id, title, topic and linked_todo_id."""
+    """Empty the items the person asking may not read. Every item needs its id."""
     reach = await reach_of(pool, [], research_ids=[item["id"] for item in items])
-    for item in items:
-        if reach.allows("research", item["id"]):
-            continue
-        text = why_hidden(reach.research.get(item["id"]))
-        # The AI may have written the topic of research made by a Generate task.
-        topic = "Research" if item["linked_todo_id"] else item["topic"]
+    closed = [item for item in items if not reach.allows("research", item["id"])]
+    if not closed:
+        return
+    # Looked up here, so that no page is ever told who typed a topic.
+    async with pool.acquire() as conn:
+        typed = {row["id"]: row["topic"] for row in await conn.fetch(
+            "SELECT id, topic FROM research_sessions WHERE id = ANY($1::int[]) AND asked_by = $2",
+            [item["id"] for item in closed], person_asking(),
+        )}
+    for item in closed:
+        record = reach.research.get(item["id"])
+        text = why_hidden(record)
         item.update(
-            hidden=True, title=topic, topic=topic, summary=text, content=text, content_html=_render_markdown_html(text),
+            hidden=True, title=HIDDEN_OLDER_TITLE if record is None else HIDDEN_TITLE,
+            topic=typed.get(item["id"], ""), summary=text, content=text, content_html=_render_markdown_html(text),
             refinement=None, error=None, sources=[], source_research_ids=[], source_document_refs=[],
         )
 

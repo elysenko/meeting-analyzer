@@ -2060,7 +2060,7 @@ async def workspace_linked_content(request: Request, workspace_id: int):
             workspace_id,
         )
         research = [dict(r) for r in await conn.fetch(
-            "SELECT id, title, topic, linked_todo_id FROM research_sessions WHERE id = ANY($1::int[])",
+            "SELECT id, title FROM research_sessions WHERE id = ANY($1::int[])",
             [r["content_id"] for r in links if r["content_type"] == "research"],
         )]
     await research_svc.hide_closed_research(app.state.db_pool, research)

@@ -12,6 +12,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from starlette.responses import StreamingResponse
 
+from access import person_asking
 from models import ResearchRefineRequest, ResearchRequest
 from services import chat_svc as _chat_svc
 from services import research_svc as _research_svc
@@ -203,6 +204,7 @@ async def create_research_session(request: Request, workspace_id: int, body: Res
         mode,
         (body.research_type or "general").strip() or "general",
         built_from=reach.record(body.meeting_ids, body.document_ids, [*research_ids, *related_ids]),
+        asked_by=person_asking(),
     )
 
     async def stream():
