@@ -4219,6 +4219,7 @@ async def _run_generate_task_question_research(
         linked_todo_id=session["todo"]["id"],
         source_research_ids=prior_ids,
         built_from=session["sources"],
+        made_by=session.get("made_by"),
     )
     yield json.dumps({"research_id": research_id, "status": f'Researching "{question.get("label") or question.get("key")}"...'}) + "\n"
     prior_research: list[dict[str, Any]] = []
@@ -4428,6 +4429,7 @@ async def _run_generate_task_question_chat(
             linked_todo_id=session["todo"]["id"],
             source_research_ids=prior_ids,
             built_from=session["sources"],
+            made_by=session.get("made_by"),
         )
         prior_research_chat: list[dict[str, Any]] = []
         if prior_ids:
@@ -4594,6 +4596,8 @@ async def _run_generate_task_research_stream(
             workspace_id,
             session["todo"],
             session["related_research_ids"],
+            made_by=session.get("made_by"),
+            known=session["sources"],
         )
     try:
         yield json.dumps({"research_id": linked_research_id, "status": "Running quick research on your topic..."}) + "\n"
@@ -5462,6 +5466,7 @@ async def _set_workspace_todo_status(
     *,
     conn: asyncpg.Connection | None = None,
 ) -> None:
+    """Mark the to-do of a task. A task outlives its to-do, so one that is gone is no error here."""
     normalized_status = _normalize_todo_status(status)
     source, owner_id, todo_index = _parse_workspace_todo_id(todo_id)
     owns_conn = conn is None
@@ -5470,7 +5475,7 @@ async def _set_workspace_todo_status(
     if source == "manual":
         try:
             assert conn is not None
-            result = await conn.execute(
+            await conn.execute(
                 """
                 UPDATE workspace_todos
                 SET status = $1, updated_at = NOW()
@@ -5480,17 +5485,18 @@ async def _set_workspace_todo_status(
                 owner_id,
                 workspace_id,
             )
-            if result == "UPDATE 0":
-                raise HTTPException(status_code=404, detail="To-do not found")
             return
         finally:
             if owns_conn and conn is not None:
                 await app.state.db_pool.release(conn)
     try:
         assert conn is not None
-        meeting, todos = await _load_meeting_todos_for_update(owner_id, conn=conn)
+        try:
+            _, todos = await _load_meeting_todos_for_update(owner_id, conn=conn)
+        except HTTPException:
+            return
         if todo_index is None or todo_index < 0 or todo_index >= len(todos):
-            raise HTTPException(status_code=404, detail="To-do not found")
+            return
         todos[todo_index]["status"] = normalized_status
         await conn.execute(
             "UPDATE meetings SET todos = $1::jsonb WHERE id = $2 AND workspace_id = $3",
@@ -6357,14 +6363,15 @@ async def _create_research_session(
     source_research_ids: list[int] | None = None,
     source_document_refs: list[dict[str, Any]] | None = None,
     built_from: dict[str, list[int]] | None = None,
+    made_by: str | None,
 ) -> int:
     async with app.state.db_pool.acquire() as conn:
         row = await conn.fetchrow(
             """INSERT INTO research_sessions (
                     workspace_id, title, topic, mode, research_type, status, linked_todo_id, source_research_ids, source_document_refs,
-                    built_from
+                    built_from, made_by
                )
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10::jsonb)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10::jsonb, $11)
                RETURNING id""",
             workspace_id,
             title or topic[:120],
@@ -6376,6 +6383,7 @@ async def _create_research_session(
             json.dumps(source_research_ids or []),
             json.dumps(source_document_refs or []),
             json.dumps(built_from) if built_from is not None else None,
+            made_by,
         )
     return row["id"]
 
@@ -7147,18 +7155,14 @@ async def _get_workspace_todo_item_by_id(workspace_id: int, todo_id: str) -> dic
     raise HTTPException(status_code=404, detail="To-do not found")
 
 
-async def _todo_of_task(workspace_id: int, task_row: Any) -> dict[str, Any]:
-    try:
-        return await _get_workspace_todo_item_by_id(workspace_id, task_row["todo_id"])
-    except HTTPException as exc:
-        raise HTTPException(status_code=404, detail=saved_tasks.CLOSED_TASK) from exc
+async def _todo_record(todo: dict[str, Any], known: dict[str, list] | None = None) -> dict[str, list] | None:
+    """What a run or research has in it when only its title and topic are written yet: the words of the to-do.
 
-
-async def _todo_record(todo: dict[str, Any]) -> dict[str, list]:
-    """What research has in it when only its title and topic are written yet: the words of the to-do."""
+    When nobody can tell any more where the to-do is from, only a record from before, known, still says it.
+    """
     async with app.state.db_pool.acquire() as conn:
-        meetings = await meetings_of_todos(conn, [todo["id"]])
-    return saved_tasks.union({"todo": [todo["id"]], "meeting": meetings[todo["id"]]})
+        meetings = (await meetings_of_todos(conn, [todo["id"]]))[todo["id"]]
+    return known if 0 in meetings else saved_tasks.union({"todo": [todo["id"]], "meeting": meetings})
 
 
 async def _suggest_related_research_sessions(
@@ -7175,6 +7179,9 @@ async def _ensure_task_linked_research_session(
     workspace_id: int,
     todo: dict[str, Any],
     related_research_ids: list[int] | None = None,
+    *,
+    made_by: str | None,
+    known: dict[str, list] | None,
 ) -> int:
     return await _create_research_session(
         workspace_id,
@@ -7185,7 +7192,8 @@ async def _ensure_task_linked_research_session(
         status="draft",
         linked_todo_id=todo["id"],
         source_research_ids=related_research_ids or [],
-        built_from=await _todo_record(todo),
+        built_from=await _todo_record(todo, known),
+        made_by=made_by,
     )
 
 
@@ -7730,14 +7738,19 @@ async def _clone_generate_run_research_session(
     todo: dict[str, Any],
     source_research_id: int | None,
     related_research_ids: list[int] | None = None,
+    *,
+    made_by: str | None,
+    known: dict[str, list] | None,
 ) -> int:
     if not source_research_id:
-        return await _ensure_task_linked_research_session(workspace_id, todo, related_research_ids)
+        return await _ensure_task_linked_research_session(
+            workspace_id, todo, related_research_ids, made_by=made_by, known=known)
     async with app.state.db_pool.acquire() as conn:
         source_row = await conn.fetchrow(
             """
             SELECT id, title, topic, mode, research_type, status, summary, content, sources,
-                   llm_provider, llm_model, error, refinement, source_research_ids, source_document_refs, built_from
+                   llm_provider, llm_model, error, refinement, source_research_ids, source_document_refs, built_from,
+                   made_by
             FROM research_sessions
             WHERE workspace_id = $1 AND id = $2
             """,
@@ -7745,7 +7758,8 @@ async def _clone_generate_run_research_session(
             source_research_id,
         )
     if not source_row:
-        return await _ensure_task_linked_research_session(workspace_id, todo, related_research_ids)
+        return await _ensure_task_linked_research_session(
+            workspace_id, todo, related_research_ids, made_by=made_by, known=known)
     source_data = dict(source_row)
     resolved_related_ids = (
         list(related_research_ids)
@@ -7754,6 +7768,7 @@ async def _clone_generate_run_research_session(
     )
     source_document_refs = _json_list(source_data.get("source_document_refs"))
     built_from = saved_tasks.record_of(source_data["built_from"])
+    todo_record = await _todo_record(todo, known)
     cloned_research_id = await _create_research_session(
         workspace_id,
         str(source_data.get("topic") or todo["task"]),
@@ -7764,8 +7779,9 @@ async def _clone_generate_run_research_session(
         linked_todo_id=todo["id"],
         source_research_ids=resolved_related_ids,
         source_document_refs=source_document_refs,
-        built_from=saved_tasks.union(
-            {"research": [source_data["id"]]} if built_from is None else built_from, await _todo_record(todo)),
+        built_from=None if todo_record is None else saved_tasks.union(
+            {"research": [source_data["id"]]} if built_from is None else built_from, todo_record),
+        made_by=source_data["made_by"],
     )
     await _update_research_session(
         cloned_research_id,
@@ -7786,6 +7802,7 @@ async def _clone_generate_run_research_session(
 async def _create_generate_task_run(
     workspace_id: int,
     task_row: Any,
+    todo: dict[str, Any],
     *,
     seed_state: dict[str, Any] | None = None,
     artifact_template: str | None = None,
@@ -7793,7 +7810,6 @@ async def _create_generate_task_run(
     preserve_downstream_state: bool = False,
 ) -> Any:
     task_data = dict(task_row)
-    todo = await _todo_of_task(workspace_id, task_data)
     seed = seed_state or _serialize_generate_task_row(task_row)
     resolved_template = (artifact_template or seed.get("artifact_template") or "requirements").strip() or "requirements"
     config = _get_template_config(resolved_template)
@@ -7807,11 +7823,15 @@ async def _create_generate_task_run(
     default_related_ids = [item["id"] for item in suggested if item.get("score", 0) > 0][:3]
     related_ids = list(seed.get("related_research_ids") or default_related_ids)
     if preserve_downstream_state:
+        built_from = saved_tasks.record_of(seed.get("built_from"))
+        made_by = seed.get("made_by")
         grounding_research_id = await _clone_generate_run_research_session(
             workspace_id,
             todo,
             int(seed.get("linked_research_id") or seed.get("grounding_research_id") or 0) or None,
             related_ids,
+            made_by=made_by,
+            known=built_from,
         )
         question_plan = [item for item in _json_list(seed.get("question_plan")) if isinstance(item, dict)]
         grounding_pack = _normalize_generate_grounding_pack(seed.get("grounding_pack"))
@@ -7820,10 +7840,12 @@ async def _create_generate_task_run(
         answer_evidence = _json_dict(seed.get("answer_evidence"))
         question_research = _json_dict(seed.get("question_research"))
         answer_meta = _normalize_generate_answer_meta(seed.get("answer_meta"))
-        built_from = saved_tasks.record_of(seed.get("built_from"))
         current_step = str(seed.get("current_step") or "setup").strip() or "setup"
     else:
-        grounding_research_id = await _ensure_task_linked_research_session(workspace_id, todo, related_ids)
+        built_from = await _todo_record(todo)
+        made_by = None if built_from is None else person_asking()
+        grounding_research_id = await _ensure_task_linked_research_session(
+            workspace_id, todo, related_ids, made_by=made_by, known=built_from)
         question_plan = []
         grounding_pack = {}
         template_draft = {}
@@ -7831,7 +7853,6 @@ async def _create_generate_task_run(
         answer_evidence = {}
         question_research = {}
         answer_meta = {}
-        built_from = {}
         current_step = "setup"
     initial_title = (seed.get("title") or f'{config["label"]}: {todo["task"][:80]}').strip()
     async with app.state.db_pool.acquire() as conn:
@@ -7847,7 +7868,8 @@ async def _create_generate_task_run(
                 selected_research_ids, selected_todo_ids, selected_todo_people,
                 related_research_ids, grounding_research_id, question_plan, grounding_pack, template_draft,
                 answers, answer_evidence, question_research, answer_meta,
-                prompt, current_step, latest_document_id, status, is_stale, stale_flags, built_from
+                prompt, current_step, latest_document_id, status, is_stale, stale_flags, built_from,
+                made_by
             )
             VALUES (
                 $1, $2, $3, $4, $5,
@@ -7855,7 +7877,8 @@ async def _create_generate_task_run(
                 $10::jsonb, $11::jsonb, $12::jsonb,
                 $13::jsonb, $14, $15::jsonb, $16::jsonb, $17::jsonb,
                 $18::jsonb, $19::jsonb, $20::jsonb, $21::jsonb,
-                $22, $23, NULL, 'draft', FALSE, '[]'::jsonb, $24::jsonb
+                $22, $23, NULL, 'draft', FALSE, '[]'::jsonb, $24::jsonb,
+                $25
             )
             RETURNING *
             """,
@@ -7883,6 +7906,7 @@ async def _create_generate_task_run(
             seed.get("prompt"),
             current_step,
             None if built_from is None else json.dumps(built_from),
+            made_by,
         )
         await _sync_generate_task_snapshot_from_run(task_data["id"], run_row, conn=conn)
         return run_row
@@ -7947,7 +7971,6 @@ async def _build_generate_task_payload(
     data["active_run_updated_at"] = active_run_row["updated_at"] if active_run_row else task_data.get("updated_at")
     data["task_created_at"] = task_data.get("created_at")
     data["task_updated_at"] = task_data.get("updated_at")
-    todo = await _todo_of_task(workspace_id, data)
     async with app.state.db_pool.acquire() as conn:
         run_rows = await conn.fetch(
             """
@@ -7975,6 +7998,14 @@ async def _build_generate_task_payload(
     reach = await saved_tasks.reach_of(
         app.state.db_pool, [data], [*run_records, *saved_tasks.chat_records(chat_lines)])
     saved_tasks.leave_out(data, reach)
+    todos = {item["id"]: item for item in await _list_workspace_todo_items(workspace_id)}
+    todo = todos.get(data["todo_id"])
+    if not todo:
+        if data["title"] == saved_tasks.HIDDEN_TASK_TITLE:
+            raise HTTPException(status_code=404, detail=saved_tasks.CLOSED_TASK)
+        stand_in = {"id": 0, "task": data["title"], "created_at": data["task_created_at"],
+                    "updated_at": data["task_updated_at"]}
+        todo = {**_normalize_workspace_manual_todo(stand_in), "id": data["todo_id"]}
     saved_tasks.show_chat(data, chat_lines, reach, run_records)
     linked_research = None
     if data.get("linked_research_id"):
@@ -8047,7 +8078,7 @@ async def _list_generate_task_sessions(workspace_id: int) -> list[dict[str, Any]
                    gts.active_run_id,
                    COALESCE(gtr.run_number, 0) AS run_number,
                    COALESCE(gtr.is_stale, FALSE) AS is_stale,
-                   gtr.answer_meta, gtr.built_from,
+                   gtr.answer_meta, gtr.built_from, gtr.made_by,
                    COALESCE((SELECT COUNT(*) FROM generate_task_runs runs WHERE runs.task_id = gts.id), 0) AS run_count
             FROM generate_task_sessions gts
             LEFT JOIN generate_task_runs gtr ON gtr.id = gts.active_run_id
@@ -8063,7 +8094,7 @@ async def _list_generate_task_sessions(workspace_id: int) -> list[dict[str, Any]
     for payload in payloads:
         payload = saved_tasks.for_page(saved_tasks.leave_out(payload, reach))
         todo = todos.get(payload["todo_id"], {})
-        payload.setdefault("todo_task", todo.get("task") or "")
+        payload.setdefault("todo_task", todo.get("task") or payload["title"])
         payload["todo_status"] = todo.get("status") or "incomplete"
         payload["can_create"] = not bool(_build_generate_review_blockers(payload))
         sessions.append(payload)
@@ -8141,6 +8172,7 @@ async def _create_or_get_generate_task_session(
     await _create_generate_task_run(
         workspace_id,
         task_row,
+        todo,
         seed_state=initial_seed,
         artifact_template=artifact_template,
         output_type=initial_output,
@@ -8152,9 +8184,11 @@ async def _create_or_get_generate_task_session(
 async def _fork_generate_task_run(workspace_id: int, task_id: int, run_id: int) -> dict[str, Any]:
     task_row, _, _ = await _fetch_generate_task_rows(workspace_id, task_id)
     source_run_row = await _fetch_generate_task_run_row(task_id, run_id)
+    session = await _get_generate_task_session(workspace_id, task_id, run_id=run_id)
     await _create_generate_task_run(
         workspace_id,
         task_row,
+        session["todo"],
         seed_state=_serialize_generate_task_row(source_run_row),
         artifact_template=source_run_row["artifact_template"],
         output_type=source_run_row["output_type"],
@@ -8164,11 +8198,11 @@ async def _fork_generate_task_run(workspace_id: int, task_id: int, run_id: int) 
 
 
 async def _reset_generate_task_step(workspace_id: int, task_id: int, step: str) -> dict[str, Any]:
-    task_row, active_run_row, _ = await _fetch_generate_task_rows(workspace_id, task_id)
-    if not active_run_row:
+    session = await _get_generate_task_session(workspace_id, task_id)
+    run_id = session["active_run_id"]
+    if not run_id:
         raise ValueError("No active run")
-    await _todo_of_task(workspace_id, task_row)
-    run_id = active_run_row["id"]
+    todo_record = await _todo_record(session["todo"]) if step == "setup" else None
     async with app.state.db_pool.acquire() as conn:
         if step == "research":
             await conn.execute(
@@ -8204,10 +8238,11 @@ async def _reset_generate_task_step(workspace_id: int, task_id: int, step: str) 
                    SET template_draft = '{}'::jsonb, question_plan = '[]'::jsonb,
                        grounding_pack = '{}'::jsonb, answers = '{}'::jsonb,
                        answer_evidence = '{}'::jsonb, answer_meta = '{}'::jsonb,
-                       question_research = '{}'::jsonb, built_from = '{}'::jsonb,
+                       question_research = '{}'::jsonb, built_from = COALESCE($2::jsonb, built_from),
                        current_step = 'setup', updated_at = NOW()
                    WHERE id = $1""",
                 run_id,
+                None if todo_record is None else json.dumps(todo_record),
             )
             await conn.execute(
                 """UPDATE generate_task_sessions
@@ -10981,6 +11016,7 @@ async def test_intake_flow(request: Request, workspace_id: int, task_id: int):
     if not linked_research_id:
         linked_research_id = await _ensure_task_linked_research_session(
             workspace_id, session["todo"], session["related_research_ids"],
+            made_by=session.get("made_by"), known=session["sources"],
         )
     research_topic = _build_generate_task_research_topic(session, None)
     _, document_evidence = await _build_task_document_evidence(
