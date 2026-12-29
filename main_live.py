@@ -4356,8 +4356,9 @@ async def _run_generate_task_question_chat(
     current_answer = str((session.get("answers") or {}).get(question_key) or "").strip()
     question_research = (session.get("question_research") or {}).get(question_key) or {}
     chat_history = list(question_research.get("messages") or [])
+    earlier_lines = chat_svc.task_chat_for_ai(chat_history)
     now_iso = datetime.now(timezone.utc).isoformat()
-    chat_history.append({"role": "user", "content": user_message, "created_at": now_iso})
+    chat_history.append({"role": "user", "content": user_message, "created_at": now_iso, "asked_by": person_asking()})
 
     yield json.dumps({"status": "Planning..."}) + "\n"
     preferences = await _get_workspace_llm_preferences(workspace_id)
@@ -4408,7 +4409,9 @@ async def _run_generate_task_question_chat(
 
     if "research" in tools:
         yield json.dumps({"status": "Running quick research..."}) + "\n"
-        research_topic = _build_task_question_research_topic(session, question, user_message)
+        # The AI gets a saved topic from everybody who picks the research, so what was typed stays out of it.
+        saved_topic = _build_task_question_research_topic(session, question)
+        search_topic = _build_task_question_research_topic(session, question, user_message)
         prior_ids = list(dict.fromkeys(
             (session.get("selected_research_ids") or [])
             + (session.get("related_research_ids") or [])
@@ -4417,7 +4420,7 @@ async def _run_generate_task_question_chat(
         prior_ids = [int(item) for item in prior_ids if item]
         research_id = await _create_research_session(
             workspace_id,
-            research_topic,
+            saved_topic,
             "quick",
             "general",
             title=f"Chat Research: {question_label}",
@@ -4440,7 +4443,7 @@ async def _run_generate_task_question_chat(
         try:
             chat_qr_result, chat_qr_meta = await _run_quick_research(
                 workspace_id,
-                research_topic,
+                search_topic,
                 "general",
                 None,
                 prior_research=prior_research_chat,
@@ -4451,6 +4454,9 @@ async def _run_generate_task_question_chat(
                 ).strip(),
                 document_evidence=document_evidence,
             )
+            # Without a usable answer from the AI the search topic becomes the title, and titles go to the AI too.
+            for part in ("title", "summary", "content"):
+                chat_qr_result[part] = chat_qr_result[part].replace(search_topic, saved_topic)
             await _update_research_session(
                 research_id,
                 title=chat_qr_result["title"],
@@ -4477,10 +4483,11 @@ async def _run_generate_task_question_chat(
     evidence_block = _document_evidence_prompt_block(document_evidence) if document_evidence else ""
 
     history_text = ""
-    recent_messages = chat_history[-10:]
-    if len(recent_messages) > 1:
+    # Nine: with the message asked now that makes ten.
+    recent_messages = earlier_lines[-9:]
+    if recent_messages:
         history_lines = []
-        for msg in recent_messages[:-1]:
+        for msg in recent_messages:
             role_label = "User" if msg.get("role") == "user" else "Assistant"
             history_lines.append(f"{role_label}: {msg.get('content', '')}")
         history_text = "\n".join(history_lines)
@@ -4751,13 +4758,14 @@ Base section structure on the research findings."""
             "built_from": session["sources"],
         }])
         refreshed_session = await _get_generate_task_session(workspace_id, task_id)
+        page_session = saved_tasks.for_page(refreshed_session)
         yield _json_line({
             "result": {
                 "research_id": linked_research_id,
                 "template_draft": template_draft,
-                "template_chat_history": refreshed_session["template_chat_history"],
+                "template_chat_history": page_session["template_chat_history"],
                 "ai_message": ai_message,
-                "session": saved_tasks.for_page(refreshed_session),
+                "session": page_session,
             }
         })
     except Exception as exc:

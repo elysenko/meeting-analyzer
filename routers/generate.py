@@ -14,6 +14,7 @@ from typing import Any
 from fastapi import APIRouter, Body, HTTPException, Request
 from starlette.responses import StreamingResponse
 
+from access import person_asking
 from models import (
     AddCustomSectionRequest, BrandRefreshRequest, DeliverableRequest,
     GenerateRequest, GenerateTaskAutofillRequest, GenerateTaskCreateRequest,
@@ -21,6 +22,7 @@ from models import (
     GenerateTaskUpdateRequest, QuestionChatRequest,
 )
 from services import saved_tasks
+from services.chat_svc import task_chat_for_ai
 from services.llm_prefs import _resolve_task_llm
 from services.llm_prefs_svc import _get_workspace_llm_preferences
 from services.research_svc import _get_template_config
@@ -108,6 +110,9 @@ async def get_generate_task(request: Request, workspace_id: int, task_id: int, r
 @router.patch("/workspaces/{workspace_id}/generate/tasks/{task_id}")
 async def patch_generate_task(request: Request, workspace_id: int, task_id: int, body: GenerateTaskUpdateRequest):
     await _ensure_user_workspace(request, workspace_id)
+    if body.question_research:
+        # Only the server says who typed a line; the page could name somebody else.
+        body.question_research = saved_tasks.without_who_typed(body.question_research)
     return saved_tasks.for_page(await _update_generate_task_session_row(workspace_id, task_id, body))
 
 
@@ -224,7 +229,7 @@ async def refine_generate_task_template(request: Request, workspace_id: int, tas
         raise HTTPException(status_code=400, detail="message is required")
     session = await _get_generate_task_session(workspace_id, task_id)
     template_draft = session.get("template_draft") or {}
-    chat_history = list(session.get("template_chat_history") or [])
+    chat_history = task_chat_for_ai(session.get("template_chat_history") or [])
     config = _get_template_config(session.get("artifact_template") or "requirements")
     template_label = config["label"]
     preferences = await _get_workspace_llm_preferences(request.app.state.db_pool, workspace_id)
@@ -277,7 +282,7 @@ Only return valid JSON - no markdown, no code blocks."""
         built_from=session["sources"],
     )
     await saved_tasks.add_to_chat(request.app.state.db_pool, task_id, [
-        {"role": "user", "content": user_message, "ts": now_iso},
+        {"role": "user", "content": user_message, "ts": now_iso, "asked_by": person_asking()},
         {"role": "assistant", "content": assistant_message, "ts": now_iso, "built_from": session["sources"]},
     ])
     refreshed_session = await _get_generate_task_session(workspace_id, task_id)

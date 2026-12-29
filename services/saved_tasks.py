@@ -264,6 +264,22 @@ def with_typed_answers(saved: dict[str, Any], sent: dict[str, Any] | None) -> tu
     return answers, meta
 
 
+def _without_names(lines: Any) -> list[Any]:
+    return [{key: value for key, value in line.items() if key != "asked_by"} if isinstance(line, dict) else line
+            for line in lines or []]
+
+
+def without_who_typed(question_research: dict[str, Any]) -> dict[str, Any]:
+    return {key: {**entry, "messages": _without_names(entry["messages"])}
+            if isinstance(entry, dict) and "messages" in entry else entry
+            for key, entry in question_research.items()}
+
+
 def for_page(session: dict[str, Any]) -> dict[str, Any]:
-    """A task as the page gets it: the numbers it was made from stay here."""
-    return {key: value for key, value in session.items() if key != "sources"}
+    """A task as the page gets it: the numbers it was made from and who typed the chat lines stay here."""
+    page = {key: value for key, value in session.items() if key != "sources"}
+    if "template_chat_history" in page:
+        page["template_chat_history"] = _without_names(page["template_chat_history"])
+    if "question_research" in page:
+        page["question_research"] = without_who_typed(page["question_research"])
+    return page
