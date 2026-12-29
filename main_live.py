@@ -4539,6 +4539,7 @@ async def _run_generate_task_question_chat(
         "content": assistant_message,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "answer_updated": new_answer is not None and bool(str(new_answer or "").strip()),
+        "asked_by": person_asking(),
     })
 
     answers_update: dict[str, Any] | None = None
@@ -4755,7 +4756,7 @@ Base section structure on the research findings."""
         )
         await saved_tasks.add_to_chat(app.state.db_pool, task_id, [{
             "role": "assistant", "content": ai_message, "ts": datetime.now(timezone.utc).isoformat(),
-            "built_from": session["sources"],
+            "asked_by": person_asking(), "built_from": session["sources"],
         }])
         refreshed_session = await _get_generate_task_session(workspace_id, task_id)
         page_session = saved_tasks.for_page(refreshed_session)
