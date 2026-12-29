@@ -541,6 +541,67 @@ async def tasks_from_before(app):
     say("tasks from before, with older research: the notes are still in the database", bool(kept.told(held)))
 
 
+async def typed_lines(app):
+    """What somebody typed in a chat of the task goes to the AI service only with what the same person asks next."""
+    task = await Task(app, CASES[0]).make()
+    await app.sql("INSERT INTO workspace_shares (workspace_id, user_id) VALUES ($1, 'bob')", task.private_place)
+    path = f"/workspaces/{task.place}/generate/tasks{task.path}"
+    chats = {"template/refine": (f"{TYPED} request", "Changed."), "question-chat": (f"{TYPED} question", "Done.")}
+    typed_by_ann = [typed for typed, _ in chats.values()]
+
+    async def asks(person, step, words):
+        status, _, sent = await app.ask(
+            person, "POST", f"{path}/{step}", {"question_key": "risk", "message": words})
+        if status != 200 or words not in sent:
+            raise SystemExit(f"FAILED: {person} {step} gave {status}, or the question asked now was not sent")
+        return sent
+
+    for step, (typed, answered) in chats.items():
+        sent = await asks("bob", step, f"Bob one {step}")
+        say(f"typed lines, {step}: Ann's line is not sent for Bob", typed not in sent)
+        say(f"typed lines, {step}: the answer to it is, Bob may read it", answered in sent)
+        if step == "template/refine":
+            lines = json.loads(sent.splitlines()[-1])["messages"]
+            before = [lines[place - 1]["role"] for place, line in enumerate(lines) if answered in line["content"]]
+            say(f"typed lines, {step}: a stand-in for Ann's question comes before the answer", before == ["user"])
+        sent = await asks("bob", step, f"Bob two {step}")
+        say(f"typed lines, {step}: Bob's own earlier line is sent for him", f"Bob one {step}" in sent)
+        say(f"typed lines, {step}: Ann's line still is not", typed not in sent)
+        sent = await asks("ann", step, f"Ann two {step}")
+        say(f"typed lines, {step}: Ann's own earlier line is sent for her", typed in sent)
+        say(f"typed lines, {step}: Bob's lines are not", "Bob one" not in sent and "Bob two" not in sent)
+
+    # The chat about a question can do research, and that research can be picked for the task.
+    made = [row["id"] for row in (await task.must("bob", "GET", task.path))["available_research"]]
+    await task.must("bob", "PATCH", task.path, {"selected_research_ids": made})
+    for step, body in (("research", {}), ("questions", None), ("answers/autofill", {"overwrite": True}),
+                       ("deliverable", {}), ("question-chat", {"question_key": "risk", "message": "Say more"}),
+                       ("question-research", {"question_key": "risk"})):
+        status, text, sent = await app.ask("bob", "POST", f"{path}/{step}", body)
+        say(f"typed lines, {step} by Bob: its answer does not name who typed them", "asked_by" not in text)
+        told = [words for words in (*typed_by_ann, "Ann two") if words in sent]
+        say(f"typed lines, {step} by Bob: sent {len(sent)} characters, lines of Ann in them: {told or 'none'}",
+            status == 200 and len(sent) > 0 and not told)
+
+    for step in chats:  # researching a question starts its chat again
+        await asks("ann", step, f"Ann old {step}")
+    for person in ("ann", "bob"):
+        _, page, _ = await app.ask(person, "GET", path)
+        say(f"typed lines: {person} sees them all on the page", all(
+            words in page for words in (typed_by_ann[0], "Bob one template/refine", *(f"Ann old {step}" for step in chats))))
+        say(f"typed lines: the page of {person} does not get who typed them", "asked_by" not in page)
+
+    for table, column in (("generate_task_sessions", "template_chat_history"),
+                          ("generate_task_sessions", "question_research"), ("generate_task_runs", "question_research")):
+        await app.sql(f"UPDATE {table} SET {column} = replace({column}::text, '\"asked_by\"', '\"earlier\"')::jsonb")
+    for step in chats:
+        sent = await asks("ann", step, f"Ann three {step}")
+        say(f"typed lines from before, {step}: nobody knows who typed them, so they are not sent",
+            not any(words in sent for words in (*typed_by_ann, "Bob one", "Bob two", "Ann two", "Ann old")))
+    _, page, _ = await app.ask("ann", "GET", path)
+    say("typed lines from before: still on the page", all(f"Ann old {step}" in page for step in chats))
+
+
 async def looked_up_by_number(app):
     """The look-ups themselves: for nobody, for Bob and for Ann."""
     from services.chat_svc import retrieve_research_evidence
@@ -606,7 +667,7 @@ async def run(folder, database):
         await app.sql("INSERT INTO users (id, email, name) VALUES ($1, $1 || '@example.com', $1)", person)
     only = sys.argv[1:]
     for part in (every_step, an_earlier_try, what_stays, made_again, lost_during_a_step, pick_taken_out,
-                 looked_up_by_number, todo_from_a_meeting, todo_in_a_task_from_before, todo_gone_or_moved,
+                 looked_up_by_number, typed_lines, todo_from_a_meeting, todo_in_a_task_from_before, todo_gone_or_moved,
                  tasks_from_before):
         if not only or part.__name__ in only:
             await part(app)
