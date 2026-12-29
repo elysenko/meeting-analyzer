@@ -474,15 +474,19 @@ def one_of(pages, number):
             "single": json.loads(pages["single"])}
 
 
-async def research_is_closed(app, person, place, number, private, label, why, typed=None):
+async def research_is_closed(app, person, place, number, private, label, why, typed=None, made=False):
     """The person is told why it is hidden, and no page and no AI feature gives it away.
 
-    typed is what this person typed as the topic on the research page; nobody else is given it.
+    typed is what this person typed as the topic on the research page; nobody else is given it. made: this person
+    started it, and still sees it on the pages. No AI feature gives it away then either.
     """
     pages = await look_at_research(app, person, place, number)
-    for name, text in pages.items():
+    for name, item in one_of(pages, number).items() if made else ():
+        say(f"{label}, {name}, {person} made it and still sees it, and not who made it",
+            bool(told(private, json.dumps(item))) and not item.get("hidden") and "made_by" not in item)
+    for name, text in pages.items() if not made else ():
         say(f"{label}, {name}, {person}: {told(private, text) or 'none'}", not told(private, text))
-    for name, item in one_of(pages, number).items():
+    for name, item in one_of(pages, number).items() if not made else ():
         say(f"{label}, {name}, {person} sees a neutral line, the date and why it is hidden",
             item["title"] == CLOSED_TITLES[why] and bool(item["created_at"]) and why in item["summary"])
         say(f"{label}, {name}, {person} {'sees' if typed else 'does not see'} the topic",
@@ -677,6 +681,7 @@ async def answers_from_a_todo(app):
 
 
 # What can become of a to-do itself, and whether Ann, who may read all meetings here, still gets what was made from it.
+# Where she does not, she still sees the task's research on its own pages, because she made it.
 UNCLEAR = {
     "typed by hand, then deleted": False,
     "gone from its meeting's list": False,
@@ -777,9 +782,11 @@ async def one_answer_each(app, lost, way, features):
         await happens(app, lost, todo, meeting, home, place)
     for person in ("ann", "bob"):
         stays = lost == "typed by hand" or (person == "ann" and (lost == MOVED or UNCLEAR.get(lost, False)))
+        made = person == "ann" and lost in UNCLEAR and not UNCLEAR[lost]  # the task's research, not Bob's answers
         for name, text in (await shown_to(person)).items():
-            say(f"{label}, {name}, {person}: {'still there' if stays else 'hidden'}",
-                bool(told(words, text)) == stays and (stays or HIDDEN in text))
+            there = stays or made and name == "the task's research"
+            say(f"{label}, {name}, {person}: {'still there' if there else 'hidden'}",
+                bool(told(words, text)) == there and (there or HIDDEN in text))
         if "chat" in features:
             _, _, sent = await as_the_page(app, person, place, chat, {}, page)
             say(f"{label}, sent along when {person} asks on: {told(words, sent) or 'none'}",
@@ -788,7 +795,8 @@ async def one_answer_each(app, lost, way, features):
             if "research" in features:
                 await research_is_closed(app, person, place, report, words, f"{label}, report", HIDDEN,
                                          ASK if person == asker else None)
-            await research_is_closed(app, person, place, source, words, f"{label}, the task's research", HIDDEN)
+            await research_is_closed(app, person, place, source, words, f"{label}, the task's research", HIDDEN,
+                                     made=made)
 
 
 async def todo_named_by_number(app):
