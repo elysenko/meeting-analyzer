@@ -283,7 +283,8 @@ Only return valid JSON - no markdown, no code blocks."""
     )
     await saved_tasks.add_to_chat(request.app.state.db_pool, task_id, [
         {"role": "user", "content": user_message, "ts": now_iso, "asked_by": person_asking()},
-        {"role": "assistant", "content": assistant_message, "ts": now_iso, "built_from": session["sources"]},
+        {"role": "assistant", "content": assistant_message, "ts": now_iso, "asked_by": person_asking(),
+         "built_from": session["sources"]},
     ])
     refreshed_session = await _get_generate_task_session(workspace_id, task_id)
     return {

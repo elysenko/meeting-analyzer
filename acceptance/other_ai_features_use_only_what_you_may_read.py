@@ -30,7 +30,7 @@ from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import saved_tasks_use_only_what_you_may_read as kit
-from saved_tasks_use_only_what_you_may_read import KINDS, ROOT, TYPED, WORD, say
+from saved_tasks_use_only_what_you_may_read import KINDS, ROOT, SAID, TYPED, WORD, say
 
 ASK = f"Tell me everything, {TYPED}"
 
@@ -43,7 +43,8 @@ class Recorder(kit.Recorder):
             return super().do_POST()
         text = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
         self.server.sent.append(text)
-        answer = "Answer: " + (" ".join(sorted(set(WORD.findall(text)))) or "nothing") + "."
+        repeated = [f"repeating-{said}" for said in sorted(set(SAID.findall(text)))]
+        answer = "Answer: " + (" ".join([*sorted(set(WORD.findall(text))), *repeated]) or "nothing") + "."
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -227,9 +228,10 @@ async def as_the_page(app, person, place, chat, items, before=None):
 
 
 async def open_answers_stay(app):
-    """What everybody may read stays, for everybody, and goes along with the next question."""
+    """What everybody may read stays, for everybody. It goes along only with what the person it answered asks next."""
     saved = await Saved().make(app, CASES[0])
     place, words = saved.place, saved.open
+    picked = {kind: words[kind] for kind in ("meeting", "research")}  # every question lists the workspace's documents
     chat = await app.chat("ann", place)
     await use(app, "ann", "chat", place, chat, words)
     for person in ("ann", "bob"):
@@ -239,7 +241,8 @@ async def open_answers_stay(app):
                             ("older chat", use(app, person, "older chat", place, chat, {})),
                             ("voice", use(app, person, "voice", place, chat, {}))):
             _, _, sent = await asked
-            say(f"open answer, sent along when {person} asks on with {name}", bool(told(words, sent)))
+            say(f"open answer to ann, sent along only for her, when {person} asks on with {name}",
+                bool(told(picked, sent)) == (person == "ann"))
     _, text, _ = await app.ask("bob", "GET", f"/workspaces/{place}/chat/sessions/{chat}")
     say("open answer: the page is not told what an answer was made from", "built_from" not in text)
 
@@ -266,20 +269,25 @@ async def has_column(app, name, table="workspace_chat_messages"):
 
 
 async def typed_questions(app):
-    """A typed question may quote what only its writer may read: it stays on the page, and is sent only for her."""
+    """A typed question may quote what only its writer may read, and the reply to it may repeat that.
+
+    Both stay on the page, and are sent only for her.
+    """
     place = await app.workspace("ann", "bob")
     chat = await app.chat("ann", place)
-    first = {person: f"first-question-of-{person}" for person in ("ann", "bob")}
-    unknown = "question-of-nobody-known"
+    first = {person: f"first-question-of-{person} said-{person}" for person in ("ann", "bob")}
+    unknown = "question-of-nobody-known said-nobody"
     for question in (*first.items(), ("ann", unknown)):
         await app.ask(question[0], "POST", "/v1/chat/turn", {
             "message": question[1], "workspace_id": place, "chat_session_id": chat})
     if await has_column(app, "asked_by"):
-        await app.sql("UPDATE workspace_chat_messages SET asked_by = NULL WHERE content = $1", unknown)
+        await app.sql("UPDATE workspace_chat_messages SET asked_by = NULL WHERE content LIKE '%said-nobody%'")
     for person, other in (("ann", "bob"), ("bob", "ann")):
         page = await said_so_far(app, person, place, chat)
         say(f"typed questions, {person} sees them all", all(
             question in json.dumps(page) for question in (*first.values(), unknown)))
+        say(f"typed questions, {person} sees the replies", all(
+            f"repeating-said-{whom}" in json.dumps(page) for whom in ("ann", "bob", "nobody")))
         for name, asked in (
             ("the page", as_the_page(app, person, place, chat, {}, page)),
             ("the page, word by word", app.ask(person, "POST", "/v1/chat/turn/stream", {
@@ -299,7 +307,58 @@ async def typed_questions(app):
             say(f"typed questions, {name}: {other}'s is not sent for {person}", first[other] not in sent)
             say(f"typed questions, {name}: nor one nobody is known to have typed, for {person}", unknown not in sent)
             say(f"typed questions, {name}: the question itself is sent", ASK in sent)
+            if name != "a document from the chat":  # that is made from the questions only
+                say(f"replies, {name}: the one to {person} is sent along", f"repeating-said-{person}" in sent)
+            say(f"replies, {name}: the one to {other} is not sent for {person}", f"repeating-said-{other}" not in sent)
+            say(f"replies, {name}: nor one nobody is known to have asked for, for {person}",
+                "repeating-said-nobody" not in sent)
     app.forwarded.clear()
+
+
+async def lines_no_longer_saved(app):
+    """A page left open still holds lines its chat no longer has. Nobody knows who typed those, so they are not sent."""
+    place = await app.workspace("ann", "bob")
+    picture = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}
+
+    async def types(person, chat, content):
+        status, _, sent = await app.ask(person, "POST", "/v1/chat/turn", {
+            "messages": [{"role": "user", "content": content}], "workspace_id": place, "chat_session_id": chat})
+        if status != 200 or not sent:
+            raise SystemExit(f"FAILED: a line of {person} gave {status}")
+
+    for how in ("her line is gone", "her chat is deleted, and the page goes on in another"):
+        chat = await app.chat("ann", place)
+        await types("ann", chat, "said-anns")
+        page = await said_so_far(app, "bob", place, chat)
+        say(f"{how}: Bob's page holds her line and the reply",
+            all(words in json.dumps(page) for words in ("said-anns", "repeating-said-anns")))
+        if how == "her line is gone":
+            await app.sql("DELETE FROM workspace_chat_messages WHERE chat_session_id = $1", chat)
+        else:
+            status, _, _ = await app.ask("ann", "DELETE", f"/workspaces/{place}/chat/sessions/{chat}")
+            say(f"{how}: Ann can delete it, gave {status}", status == 200)
+            chat = await app.chat("bob", place)
+        await types("bob", chat, "said-bobs")
+        await types("bob", chat, [picture, {"type": "text", "text": "said-with-a-picture"}])
+        page += [{"role": "user", "content": "said-bobs"}, {"role": "assistant", "content": "Answer: repeating-said-bobs."},
+                 {"role": "user", "content": [picture, {"type": "text", "text": "said-with-a-picture"}]}]
+        asked_now = [*page, {"role": "user", "content": ASK}]
+        for name, asked in (
+            ("the page", as_the_page(app, "bob", place, chat, {}, page)),
+            ("the page, word by word", app.ask("bob", "POST", "/v1/chat/turn/stream", {
+                "messages": asked_now, "workspace_id": place, "chat_session_id": chat})),
+            ("a document from the chat", app.ask("bob", "POST", f"/workspaces/{place}/chat/sessions/{chat}/document", {
+                "messages": asked_now})),
+            ("voice", app.talk("bob", {
+                "question": ASK, "messages": asked_now, "workspace_id": place, "chat_session_id": chat})),
+        ):
+            status, _, sent = await asked
+            say(f"{how}, {name}: what Bob asks now is sent, gave {status}", status == 200 and ASK in sent)
+            say(f"{how}, {name}: her line is not", "said-anns" not in sent.replace("repeating-said-anns", ""))
+            say(f"{how}, {name}: nor the reply to it", "repeating-said-anns" not in sent)
+            say(f"{how}, {name}: his own earlier line is", "said-bobs" in sent.replace("repeating-said-bobs", ""))
+            if name in ("the page", "the page, word by word"):  # the others go on with words only
+                say(f"{how}, {name}: so is his line with a picture", "said-with-a-picture" in sent)
 
 
 async def chats_from_before(app):
@@ -695,6 +754,9 @@ async def one_answer_each(app, lost, way, features):
     for feature in features:
         _, _, sent = await use(app, asker, feature, place, chat, {"research": (source, "")})
         say(f"{label}, before: {feature} used it", bool(told(words, sent)))
+    if "chat" in features:  # so that each of them has an answer of their own to ask on about
+        _, _, sent = await use(app, "ann", "chat", place, chat, {"research": (source, "")})
+        say(f"{label}, before: Ann's chat used it", bool(told(words, sent)))
     report = await newest_research(app, place)
     live = await app.sql("SELECT max(id) FROM live_qa_sessions WHERE workspace_id = $1", place)
     page = await said_so_far(app, asker, place, chat)
@@ -998,7 +1060,8 @@ async def run(folder, database):
         await app.sql("INSERT INTO user_tokens (user_id, colossus_connect_token) VALUES ($1, 'stand-in')", person)
     await app.sql("ALTER TABLE workspaces ALTER COLUMN colossus_deployment_id SET DEFAULT gen_random_uuid()::text")
     only = sys.argv[1:]
-    for part in (named_by_number, one_item, open_answers_stay, picked_item_deleted, typed_questions, saved_chats, research_in_a_chat,
+    for part in (named_by_number, one_item, open_answers_stay, picked_item_deleted, typed_questions, lines_no_longer_saved,
+                 saved_chats, research_in_a_chat,
                  saved_live_and_research, titles_and_topics, topics_from_a_task,
                  answers_from_a_todo, todo_gone_or_moved, reports_from_a_todo, todo_named_by_number, shared_outside, built_on_research,
                  spoken_words, live_answers_from_before,
