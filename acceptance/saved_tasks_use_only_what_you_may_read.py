@@ -30,6 +30,7 @@ ROOT = Path(__file__).resolve().parent.parent
 WORD = re.compile(r"(?:private|open)-[a-z]+-[0-9a-f]{8}")
 KEYS = ("goal", "risk", "scope")
 TYPED = "typed-by-hand"
+SAID = re.compile(r"said-\w+")
 KINDS = {"meeting": "meetings", "document": "documents", "research": "research_sessions"}
 wrong = 0
 
@@ -49,6 +50,7 @@ class Recorder(BaseHTTPRequestHandler):
         if self.server.during:
             asyncio.run_coroutine_threadsafe(self.server.during.pop()(), self.server.loop).result(30)
         words = " ".join(sorted(set(WORD.findall(text)))) or "nothing"
+        repeated = " ".join(f"repeating-{said}" for said in sorted(set(SAID.findall(text))))
         questions = [{"key": key, "id": key, "label": f"{key} {words}", "question": key, "group": "Main", "help": words,
                       "input_type": "textarea", "required": key == "goal"} for key in KEYS]
         sections = [{"key": "main", "heading": "Main", "body": words, "summary": words, "required": True,
@@ -60,8 +62,8 @@ class Recorder(BaseHTTPRequestHandler):
                   "answers": {key: f"{key}: {words}" for key in KEYS}, "organization_context": words,
                   "organization_context_summary": words, "task_understanding": words, "known_facts": [words],
                   "deliverable_requirements": [words], "template_draft": {"sections": sections},
-                  "assistant_message": f"Changed. {words}", "tools": ["documents", "research", "reason"],
-                  "answer": f"New answer: {words}", "message": f"Done. {words}"}
+                  "assistant_message": f"Changed. {words} {repeated}", "tools": ["documents", "research", "reason"],
+                  "answer": f"New answer: {words}", "message": f"Done. {words} {repeated}"}
         data = json.dumps({"content": json.dumps(answer), "provider": "stand-in", "model": "stand-in"}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -559,11 +561,7 @@ async def typed_lines(app):
     for step, (typed, answered) in chats.items():
         sent = await asks("bob", step, f"Bob one {step}")
         say(f"typed lines, {step}: Ann's line is not sent for Bob", typed not in sent)
-        say(f"typed lines, {step}: the answer to it is, Bob may read it", answered in sent)
-        if step == "template/refine":
-            lines = json.loads(sent.splitlines()[-1])["messages"]
-            before = [lines[place - 1]["role"] for place, line in enumerate(lines) if answered in line["content"]]
-            say(f"typed lines, {step}: a stand-in for Ann's question comes before the answer", before == ["user"])
+        say(f"typed lines, {step}: nor is the reply to it", answered not in sent)
         sent = await asks("bob", step, f"Bob two {step}")
         say(f"typed lines, {step}: Bob's own earlier line is sent for him", f"Bob one {step}" in sent)
         say(f"typed lines, {step}: Ann's line still is not", typed not in sent)
@@ -600,6 +598,80 @@ async def typed_lines(app):
             not any(words in sent for words in (*typed_by_ann, "Bob one", "Bob two", "Ann two", "Ann old")))
     _, page, _ = await app.ask("ann", "GET", path)
     say("typed lines from before: still on the page", all(f"Ann old {step}" in page for step in chats))
+
+
+async def replies(app):
+    """A reply can repeat what somebody typed: it goes to the AI service only with what the same person asks next."""
+    task = await Task(app, CASES[0]).make()
+    await app.sql("INSERT INTO workspace_shares (workspace_id, user_id) VALUES ($1, 'bob')", task.private_place)
+    path = f"/workspaces/{task.place}/generate/tasks{task.path}"
+    chats = ("template/refine", "question-chat")
+
+    async def asks(person, step, words):
+        status, _, sent = await app.ask(
+            person, "POST", f"{path}/{step}", {"question_key": "risk", "message": words})
+        if status != 200 or words not in sent:
+            raise SystemExit(f"FAILED: {person} {step} gave {status}, or the question asked now was not sent")
+        return sent
+
+    for step in chats:
+        await asks("ann", step, "said-anns")
+        say(f"replies, {step}: the reply repeats her line, or this part proves nothing",
+            "repeating-said-anns" in (await app.ask("ann", "GET", path))[1])
+        for person in ("ann", "bob"):
+            page = (await app.ask(person, "GET", path))[1]
+            say(f"replies, {step}: {person} reads it on the page", "repeating-said-anns" in page)
+        sent = await asks("bob", step, "said-bobs")
+        say(f"replies, {step}: for Bob the reply to Ann is not sent", "said-anns" not in sent)
+        sent = await asks("bob", step, "said-more")
+        say(f"replies, {step}: the reply to himself is", "repeating-said-bobs" in sent)
+        say(f"replies, {step}: the one to Ann still is not", "said-anns" not in sent)
+        sent = await asks("ann", step, "said-again")
+        say(f"replies, {step}: for Ann the reply to herself is sent", "repeating-said-anns" in sent)
+        say(f"replies, {step}: those to Bob are not", "said-bobs" not in sent and "said-more" not in sent)
+
+    # Bob runs steps again that Ann began. Her lines and the replies to them stay hers.
+    for step, body in (("research", {}), ("questions", None), ("answers/autofill", {"overwrite": True}),
+                       ("deliverable", {})):
+        status, _, sent = await app.ask("bob", "POST", f"{path}/{step}", body)
+        say(f"replies, {step} again by Bob: sent {len(sent)} characters, nothing of Ann's chat in them",
+            status == 200 and len(sent) > 0 and not any(words in sent for words in ("said-anns", "said-again")))
+    for step in chats:
+        sent = await asks("bob", step, "said-later")
+        say(f"replies, {step} after that: nothing of Ann's is sent for Bob",
+            "said-anns" not in sent and "said-again" not in sent)
+        sent = await asks("ann", step, "said-last")
+        say(f"replies, {step} after that: the replies to her are sent for Ann", "repeating-said-again" in sent)
+    status, _, sent = await app.ask("bob", "POST", f"{path}/question-research", {"question_key": "risk"})
+    say("replies, question-research again by Bob: nothing of Ann's chat is sent",
+        status == 200 and len(sent) > 0 and not any(words in sent for words in ("said-anns", "said-again", "said-last")))
+
+    for step in chats:
+        await asks("ann", step, "said-before")
+    for table, column in (("generate_task_sessions", "template_chat_history"),
+                          ("generate_task_sessions", "question_research"), ("generate_task_runs", "question_research")):
+        await app.sql(f"UPDATE {table} SET {column} = replace({column}::text, '\"asked_by\"', '\"earlier\"')::jsonb")
+    for person in ("ann", "bob"):
+        for step in chats:
+            sent = await asks(person, step, "said-now")
+            say(f"replies from before, {step}: nobody knows whom they answer, so not sent for {person}",
+                "repeating-said-before" not in sent and "repeating-said-anns" not in sent)
+        page = (await app.ask(person, "GET", path))[1]
+        say(f"replies from before: {person} still reads them on the page", page.count("repeating-said-before") >= 2)
+        say(f"replies: the page of {person} does not get whom they answer", "asked_by" not in page)
+
+    # A page that says Ann's lines are Bob's is not believed.
+    await asks("ann", "question-chat", "said-claimed")
+    claimed = [{"role": role, "content": words, "asked_by": "bob"}
+               for role, words in (("user", "said-claimed"), ("assistant", "repeating-said-claimed"))]
+    status, _, _ = await app.ask("bob", "PATCH", path, {
+        "question_research": {"risk": {"messages": claimed}}, "template_chat_history": claimed})
+    for step in chats:
+        sent = await asks("bob", step, "said-by-the-page")
+        say(f"replies, {step}: a page can't say that a line of Ann is Bob's, gave {status}",
+            status == 200 and "said-claimed" not in sent)
+    page = (await app.ask("bob", "GET", path))[1]
+    say("replies: the page still shows the line it sent, or this proves nothing", "repeating-said-claimed" in page)
 
 
 async def looked_up_by_number(app):
@@ -667,7 +739,7 @@ async def run(folder, database):
         await app.sql("INSERT INTO users (id, email, name) VALUES ($1, $1 || '@example.com', $1)", person)
     only = sys.argv[1:]
     for part in (every_step, an_earlier_try, what_stays, made_again, lost_during_a_step, pick_taken_out,
-                 looked_up_by_number, typed_lines, todo_from_a_meeting, todo_in_a_task_from_before, todo_gone_or_moved,
+                 looked_up_by_number, typed_lines, replies, todo_from_a_meeting, todo_in_a_task_from_before, todo_gone_or_moved,
                  tasks_from_before):
         if not only or part.__name__ in only:
             await part(app)
