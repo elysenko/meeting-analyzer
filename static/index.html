@@ -11498,11 +11498,24 @@ async function generateDeliverableFromTask() {
   generateTaskStatusEl.textContent = 'Generating deliverable... please wait.';
   beginGenerateTaskAction('Generate Deliverable', 'Generating deliverable...');
   try {
-    const resp = await fetch('/workspaces/' + currentWorkspaceId + '/generate/tasks/' + currentGenerateTaskId + '/deliverable', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ output_type: currentGenerateTask.output_type })
-    });
+    const url = '/workspaces/' + currentWorkspaceId + '/generate/tasks/' + currentGenerateTaskId + '/deliverable';
+    const request = { output_type: currentGenerateTask.output_type };
+    const send = function() {
+      return fetch(url, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(request)
+      });
+    };
+    let resp = await send();
+    if (resp.status === 409) {
+      if (!window.confirm(await parseJSONError(resp, 'Generation failed.'))) {
+        finishGenerateTaskAction('No document was made.');
+        return;
+      }
+      request.everyone_may_read = true;
+      resp = await send();
+    }
     if (!resp.ok) {
       throw new Error(await parseJSONError(resp, 'Generation failed.'));
     }

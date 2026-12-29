@@ -4816,6 +4816,13 @@ async def _run_generate_task_deliverable_stream(
     if warned:
         yield json.dumps({"warning": "Context exceeded limit. Some longer source content was excluded."}) + "\n"
     yield json.dumps({"status": "Generating deliverable..."}) + "\n"
+
+    async def still_open() -> None:
+        # Somebody can start another run meanwhile: what counts is the run this document is made from.
+        now = await _get_generate_task_session(workspace_id, task_id, run_id=session["view_run_id"])
+        if now["closed_source"] or now["left_out"].get("notes"):
+            raise RuntimeError(saved_tasks.CLOSED_SOURCE)
+
     try:
         if output_type == "pdf":
             generation_prompt = (
@@ -4866,6 +4873,7 @@ async def _run_generate_task_deliverable_stream(
             safe_title=safe_title,
             generation_prompt=generation_prompt,
             branding=session.get("branding") or {},
+            before_saving=still_open if session["only_maker_sees"] else None,
         )
         await _update_generate_task_session_row(
             workspace_id,
@@ -11379,7 +11387,14 @@ async def _generate_structured_document(
     safe_title: str,
     generation_prompt: str,
     branding: dict[str, Any] | None = None,
+    before_saving: Callable[[], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
+    """Write a document with the AI service and save it. before_saving raises when it may not be saved."""
+    async def store(*document: Any) -> dict[str, Any]:
+        if before_saving:
+            await before_saving()
+        return await _store_generated_document(workspace_id, *document)
+
     preferences = await _get_workspace_llm_preferences(workspace_id)
     provider, model = _resolve_task_llm(preferences, "generate")
     branding = branding or {}
@@ -11395,8 +11410,7 @@ async def _generate_structured_document(
         )
         content = result["content"].strip()
         filename = f'{_slugify(safe_title, 70) or "generated-document"}.md'
-        document = await _store_generated_document(
-            workspace_id,
+        document = await store(
             filename,
             "text/markdown",
             content.encode("utf-8"),
@@ -11431,8 +11445,7 @@ async def _generate_structured_document(
             ]
         ).strip()
         filename = f'{_slugify(title, 70) or "generated-report"}.pdf'
-        document = await _store_generated_document(
-            workspace_id,
+        document = await store(
             filename,
             "application/pdf",
             pdf_bytes,
@@ -11467,8 +11480,7 @@ async def _generate_structured_document(
             ]
         ).strip()
         filename = f'{_slugify(title, 70) or "generated-document"}.docx'
-        document = await _store_generated_document(
-            workspace_id,
+        document = await store(
             filename,
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             docx_bytes,
@@ -11516,8 +11528,7 @@ async def _generate_structured_document(
             ]
         ).strip()
         filename = f'{_slugify(title, 70) or "generated-workbook"}.xlsx'
-        document = await _store_generated_document(
-            workspace_id,
+        document = await store(
             filename,
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             xlsx_bytes,
@@ -11551,8 +11562,7 @@ async def _generate_structured_document(
         ]
     ).strip()
     filename = f'{_slugify(title, 70) or "generated-deck"}.pptx'
-    document = await _store_generated_document(
-        workspace_id,
+    document = await store(
         filename,
         "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         pptx_bytes,

@@ -221,6 +221,7 @@ class BrandRefreshRequest(BaseModel):
 
 class DeliverableRequest(BaseModel):
     output_type: str | None = None
+    everyone_may_read: bool = False
 
 
 class GenerateRequest(BaseModel):

@@ -25,6 +25,11 @@ PICKS = {
 }
 HIDDEN_TASK_TITLE = "Task, hidden because its to-do is no longer available"
 CLOSED_TASK = "This task can't be opened, because its to-do is no longer available."
+EVERYONE_MAY_READ = ("This task uses something only you can still see, because a to-do is no longer available. "
+                     "Everyone in this workspace will be able to read the document. Make it?")
+CLOSED_SOURCE = ("This document can't be made, because this task used something you can't open any more. "
+                 "Everyone in the workspace would be able to read it.")
+NEVER_ON_A_PAGE = ("sources", "made_by", "only_maker_sees", "closed_source")
 # Older research without a record. What it was made from is known only when none of these traces of a source is there.
 # The first version in this repository, of 23 April 2026, already saved them; of older reports nobody knows.
 _RESEARCH_RECORDS = """
@@ -200,7 +205,11 @@ def _empty(part: Any) -> Any:
 
 
 def leave_out(task: dict[str, Any], reach: Reach) -> dict[str, Any]:
-    """Take out of a loaded task what the person asking may not read. Adds left_out and sources."""
+    """Take out of a loaded task what the person asking may not read.
+
+    Adds left_out and sources. A document is open to the whole workspace, so for making one it also adds
+    only_maker_sees, and closed_source: the task used something its maker can't open any more.
+    """
     record = with_todos(record_of(task.pop("built_from", None)), todos_in(task))
     own = _made_by_person_asking(task.get("made_by")) and reach.covers_for_maker(record)
 
@@ -210,14 +219,17 @@ def leave_out(task: dict[str, Any], reach: Reach) -> dict[str, Any]:
 
     if not own and not reach.allows("todo", task["todo_id"]):
         task["title"] = task["todo_task"] = HIDDEN_TASK_TITLE
+    taken_out = False
     dropped: dict[str, set] = {"meeting": set(), "document": set(), "research": set(), "todo": set()}
     for field, kind in PICKS.items():
         closed = {number for number in task[field] if not stays(kind, number)}
         task[field] = [number for number in task[field] if number not in closed]
         dropped[kind] |= closed & reach.exist[kind]
+        taken_out = taken_out or bool(closed)
     linked = task.get("linked_research_id")
     if linked and not stays("research", linked):
         dropped["research"] |= {linked} & reach.exist["research"]
+        taken_out = True
         task["linked_research_id"] = None
         if "grounding_research_id" in task:
             task["grounding_research_id"] = None
@@ -236,6 +248,9 @@ def leave_out(task: dict[str, Any], reach: Reach) -> dict[str, Any]:
             task[part] = _empty(task[part])
         task["question_research"] = _own_words(task["question_research"])
     task["left_out"] = left_out
+    task["only_maker_sees"] = own and not reach.covers(record)
+    task["closed_source"] = own and (
+        taken_out or not all(reach.shows(number) for number in record.get("research", ())))
     return task
 
 
@@ -319,8 +334,8 @@ def without_who_typed(question_research: dict[str, Any]) -> dict[str, Any]:
 
 
 def for_page(session: dict[str, Any]) -> dict[str, Any]:
-    """A task as the page gets it: the numbers it was made from, who made it and who typed the chat lines stay here."""
-    page = {key: value for key, value in session.items() if key not in ("sources", "made_by")}
+    """A task as the page gets it: what only the server needs and who typed the chat lines stay here."""
+    page = {key: value for key, value in session.items() if key not in NEVER_ON_A_PAGE}
     if "template_chat_history" in page:
         page["template_chat_history"] = _without_names(page["template_chat_history"])
     if "question_research" in page:
