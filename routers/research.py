@@ -12,6 +12,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from starlette.responses import StreamingResponse
 
+from access import person_asking
 from models import ResearchRefineRequest, ResearchRequest
 from services import chat_svc as _chat_svc
 from services import research_svc as _research_svc
@@ -48,7 +49,9 @@ async def list_research_sessions(request: Request, workspace_id: int):
                ORDER BY rs.created_at DESC""",
             workspace_id,
         )
-    return [_serialize_research_row(r) for r in rows]
+    items = [_serialize_research_row(r) for r in rows]
+    await _research_svc.hide_closed_research(request.app.state.db_pool, items)
+    return items
 
 
 @router.get("/workspaces/{workspace_id}/research/{research_id}")
@@ -74,7 +77,9 @@ async def get_research_session(request: Request, workspace_id: int, research_id:
         )
     if not row:
         raise HTTPException(status_code=404, detail="Research session not found")
-    return _serialize_research_row(row)
+    item = _serialize_research_row(row)
+    await _research_svc.hide_closed_research(request.app.state.db_pool, [item])
+    return item
 
 
 @router.delete("/workspaces/{workspace_id}/research/{research_id}")
@@ -146,11 +151,8 @@ async def refine_research_question(request: Request, workspace_id: int, body: Re
     )
     result["llm_provider"] = meta.get("provider")
     result["llm_model"] = meta.get("model")
-    related = await _research_svc.suggest_related_research_sessions(pool, workspace_id, topic)
     context_lines = []
-    for item in related[:4]:
-        if item.get("score", 0) <= 0:
-            continue
+    for item in await _research_svc.related_research_for_prefill(pool, workspace_id, topic):
         context_lines.append(
             f'Research [{item.get("id")}] {item.get("title") or item.get("topic")}\n'
             f'{_excerpt_text(item.get("summary"), 900)}'
@@ -188,24 +190,26 @@ async def create_research_session(request: Request, workspace_id: int, body: Res
     if not topic:
         raise HTTPException(status_code=400, detail="topic is required")
 
-    research_id = await _research_svc.create_research_session(
+    # The filled-in answers of a refinement may repeat words of this research.
+    related_ids = [
+        item["id"] for item in await _research_svc.related_research_for_prefill(pool, workspace_id, topic)
+    ] if body.refinement else []
+    reach = await reach_of(
+        pool, [], [{"meeting": body.meeting_ids, "document": body.document_ids}], [*body.research_ids, *related_ids])
+    research_ids = [number for number in body.research_ids if reach.allows("research", number)]
+    research_id, built_from = await _research_svc.create_research_session(
         pool,
         workspace_id,
         topic,
         mode,
         (body.research_type or "general").strip() or "general",
+        built_from=reach.record(body.meeting_ids, body.document_ids, [*research_ids, *related_ids]),
+        asked_by=person_asking(),
     )
 
     async def stream():
         yield json.dumps({"research_id": research_id, "status": f"Starting {mode} research..."}) + "\n"
         try:
-            built_from = None
-            if body.chat_session_id:
-                reach = await reach_of(
-                    pool, [], [{"meeting": body.meeting_ids or [], "document": body.document_ids or []}],
-                    body.research_ids or [],
-                )
-                built_from = reach.record(body.meeting_ids or [], body.document_ids or [], body.research_ids or [])
             refinement_contract = None
             normalized_refinement = _research_svc._normalize_research_refinement(body.refinement)
             if normalized_refinement:
@@ -225,7 +229,7 @@ async def create_research_session(request: Request, workspace_id: int, body: Res
                 )
             document_evidence: list[dict[str, Any]] = []
             prior_research: list[dict[str, Any]] = []
-            has_sources = bool(body.document_ids or body.meeting_ids or body.research_ids)
+            has_sources = bool(body.document_ids or body.meeting_ids or research_ids)
             if has_sources:
                 yield json.dumps({"status": "Retrieving evidence from selected sources..."}) + "\n"
             if body.document_ids:
@@ -240,9 +244,9 @@ async def create_research_session(request: Request, workspace_id: int, body: Res
                     document_evidence.extend(mtg_ev)
                 except Exception as exc:
                     logger.warning("Research meeting evidence retrieval failed: %s", exc)
-            if body.research_ids:
+            if research_ids:
                 try:
-                    res_ev = await _chat_svc.retrieve_research_evidence(pool, workspace_id, body.research_ids, topic)
+                    res_ev = await _chat_svc.retrieve_research_evidence(pool, workspace_id, research_ids, topic)
                     prior_research = res_ev
                 except Exception as exc:
                     logger.warning("Research prior-research retrieval failed: %s", exc)

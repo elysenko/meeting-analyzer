@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 
 from fastapi import HTTPException
 
+from access import person_asking
 from config import (
     DEEP_RESEARCH_ROOT,
     DOCUMENT_RETRIEVAL_LIMIT,
@@ -26,6 +27,8 @@ from config import (
     RESEARCH_MATCH_STOPWORDS,
     RESEARCH_TYPE_OVERLAYS,
 )
+from services.chat_svc import why_hidden
+from services.saved_tasks import allowed_research, reach_of, union
 from services.text_svc import _excerpt_text, _render_markdown_html
 
 logger = logging.getLogger("meeting-analyzer")
@@ -562,13 +565,20 @@ async def create_research_session(
     linked_todo_id: str | None = None,
     source_research_ids: list[int] | None = None,
     source_document_refs: list[dict[str, Any]] | None = None,
-) -> int:
-    async with pool.acquire() as conn:
+    built_from: dict[str, list[int]],
+    asked_by: str | None,
+) -> tuple[int, dict[str, list[int]]]:
+    """Save a new item. Gives its number, and its record: built_from with that number added.
+
+    asked_by is who typed the topic, or None when the app wrote it.
+    """
+    async with pool.acquire() as conn, conn.transaction():
         row = await conn.fetchrow(
             """INSERT INTO research_sessions (
-                    workspace_id, title, topic, mode, research_type, status, linked_todo_id, source_research_ids, source_document_refs
+                    workspace_id, title, topic, mode, research_type, status, linked_todo_id, source_research_ids, source_document_refs,
+                    asked_by
                )
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10)
                RETURNING id""",
             workspace_id,
             title or topic[:120],
@@ -579,8 +589,12 @@ async def create_research_session(
             linked_todo_id,
             json.dumps(source_research_ids or []),
             json.dumps(source_document_refs or []),
+            asked_by,
         )
-    return row["id"]
+        record = union(built_from, {"research": [row["id"]]})
+        await conn.execute(
+            "UPDATE research_sessions SET built_from = $1::jsonb WHERE id = $2", json.dumps(record), row["id"])
+    return row["id"], record
 
 
 async def update_research_session(
@@ -709,6 +723,32 @@ def serialize_research_row(row: Any) -> dict[str, Any]:
     if data.get("artifact_template"):
         data["template_label"] = _get_template_config(data["artifact_template"])["label"]
     return data
+
+
+HIDDEN_TITLE = "Research, hidden because it used something you can't open"
+HIDDEN_OLDER_TITLE = "Research, hidden because we can't tell what it was based on"
+
+
+async def hide_closed_research(pool, items: list[dict[str, Any]]) -> None:
+    """Empty the items the person asking may not read. Every item needs its id."""
+    reach = await reach_of(pool, [], research_ids=[item["id"] for item in items])
+    closed = [item for item in items if not reach.allows("research", item["id"])]
+    if not closed:
+        return
+    # Looked up here, so that no page is ever told who typed a topic.
+    async with pool.acquire() as conn:
+        typed = {row["id"]: row["topic"] for row in await conn.fetch(
+            "SELECT id, topic FROM research_sessions WHERE id = ANY($1::int[]) AND asked_by = $2",
+            [item["id"] for item in closed], person_asking(),
+        )}
+    for item in closed:
+        record = reach.research.get(item["id"])
+        text = why_hidden(record)
+        item.update(
+            hidden=True, title=HIDDEN_OLDER_TITLE if record is None else HIDDEN_TITLE,
+            topic=typed.get(item["id"], ""), summary=text, content=text, content_html=_render_markdown_html(text),
+            refinement=None, error=None, sources=[], source_research_ids=[], source_document_refs=[],
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1528,8 +1568,11 @@ async def suggest_related_research_sessions(
             workspace_id,
             exclude_research_id,
         )
+    allowed = await allowed_research(pool, [row["id"] for row in rows])
     ranked = []
     for row in rows:
+        if row["id"] not in allowed:
+            continue
         data = serialize_research_row(row)
         data["score"] = _score_term_overlap(
             topic,
@@ -1543,6 +1586,12 @@ async def suggest_related_research_sessions(
         )
     )
     return ranked
+
+
+async def related_research_for_prefill(pool, workspace_id: int, topic: str) -> list[dict[str, Any]]:
+    """The research whose words go into the prompt that fills in the refinement answers."""
+    related = await suggest_related_research_sessions(pool, workspace_id, topic)
+    return [item for item in related[:4] if item["score"] > 0]
 
 
 async def suggest_refinement_prefill(

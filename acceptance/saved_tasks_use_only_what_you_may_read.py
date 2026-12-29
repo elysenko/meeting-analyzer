@@ -149,6 +149,8 @@ class App:
                     "INSERT INTO research_sessions (workspace_id, title, topic, mode, research_type, status, summary,"
                     " content) VALUES ($1, $2, $2, 'quick', 'general', 'completed', $2, $2) RETURNING id",
                     workspace, word)
+                await self.sql("UPDATE research_sessions SET built_from = jsonb_build_object('research',"
+                               " jsonb_build_array(id)) WHERE id = $1", number)
             made[kind] = (number, word)
         return made
 
@@ -156,8 +158,8 @@ class App:
 class Task:
     """A task with private picks and AI-made notes. `maker` made it; Bob asks, and after lose() he may not read them."""
 
-    def __init__(self, app, case):
-        self.app, self.case = app, case
+    def __init__(self, app, case, kinds=tuple(KINDS)):
+        self.app, self.case, self.kinds = app, case, kinds
         self.maker = "ann" if case == "picked by Ann" else "bob"
 
     async def make(self):
@@ -175,8 +177,10 @@ class Task:
         task = await self.must(self.maker, "POST", "", {"todo_id": name})
         self.path = f"/{task['id']}"
         self.number = task["id"]
-        picks = {f"selected_{kind}_ids": [self.open[kind][0], self.private[kind][0]] for kind in KINDS}
-        await self.must(self.maker, "PATCH", self.path, {**picks, "related_research_ids": [self.private["research"][0]]})
+        picks = {f"selected_{kind}_ids": [self.open[kind][0], self.private[kind][0]] if kind in self.kinds else []
+                 for kind in KINDS}
+        related = [self.private["research"][0]] if "research" in self.kinds else []
+        await self.must(self.maker, "PATCH", self.path, {**picks, "related_research_ids": related})
         # Researching one question adds a pick, and the app then wants the notes made again before a document.
         for step, body in (("research", {}), ("questions", None), ("question-research", {"question_key": "risk"}),
                            ("research", {}), ("questions", None),
@@ -376,21 +380,32 @@ async def pick_taken_out(app):
 
 
 async def tasks_from_before(app):
-    """Tasks saved by the app as it was: they have no record of what their notes were made from."""
+    """Tasks saved by the app as it was: they have no record of what their notes were made from.
+
+    Research of that time does not name all its sources either. Nobody can be checked against it, so it is hidden from
+    everybody, together with the notes made from it.
+    """
     kept = await Task(app, CASES[0]).make()
+    known = await Task(app, CASES[0], ("meeting", "document")).make()
     changed = await Task(app, CASES[0]).make()
     await changed.must("ann", "PATCH", changed.path, {f"selected_{kind}_ids": [] for kind in KINDS})
     await changed.must("ann", "PATCH", changed.path, {"related_research_ids": []})
     for table in ("generate_task_runs", "research_sessions"):
         await app.sql(f"ALTER TABLE {table} DROP COLUMN IF EXISTS built_from")
+    await app.sql("UPDATE research_sessions SET source_document_refs = '[{\"document_id\": 0, \"snippet\": \"x\"}]'"
+                  " WHERE linked_todo_id IS NULL")  # a meeting was used, and nobody can tell which
     await app.pool.close()
     await app.main.init_db()  # what the app does when it starts
     app.pool = app.main.app.state.db_pool
-    for name, task in (("as they were", kept), ("with the picks taken out", changed)):
+    for name, task in (("as they were", kept), ("without research", known), ("with the picks taken out", changed)):
         seen = await task.bob_sees()
         say(f"tasks from before, {name}: private for Bob: {task.told(seen) or 'none'}", not task.told(seen))
-    view = await kept.must("ann", "GET", kept.path)
-    say("tasks from before: Ann still has her notes", bool(kept.told(json.dumps(view["grounding_pack"]))))
+    view = await known.must("ann", "GET", known.path)
+    say("tasks from before, without research: Ann still has her notes", bool(known.told(json.dumps(view["grounding_pack"]))))
+    _, seen, _ = await app.ask("ann", "GET", f"/workspaces/{kept.place}/generate/tasks{kept.path}")
+    say("tasks from before, with older research: hidden from Ann too", not kept.told(seen))
+    held = await app.sql("SELECT string_agg(grounding_pack::text, ' ') FROM generate_task_runs")
+    say("tasks from before, with older research: the notes are still in the database", bool(kept.told(held)))
 
 
 async def looked_up_by_number(app):
