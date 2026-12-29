@@ -478,6 +478,11 @@ async def run_generate_task_research(request: Request, workspace_id: int, task_i
 async def generate_task_deliverable(request: Request, workspace_id: int, task_id: int, body: DeliverableRequest):
     await _ensure_user_workspace(request, workspace_id)
     session = await _get_generate_task_session(workspace_id, task_id)
+    if session["only_maker_sees"]:
+        if session["closed_source"]:
+            raise HTTPException(status_code=403, detail=saved_tasks.CLOSED_SOURCE)
+        if not body.everyone_may_read:
+            raise HTTPException(status_code=409, detail=saved_tasks.EVERYONE_MAY_READ)
 
     async def stream():
         try:
