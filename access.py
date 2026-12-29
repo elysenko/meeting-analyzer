@@ -12,6 +12,7 @@ from fastapi.requests import HTTPConnection
 from pydantic import TypeAdapter, ValidationError
 
 from config import ADMIN_USER_IDS
+from services.todos_svc import meeting_todos_payload, parse_workspace_todo_id
 
 # In every rule, item is the row asked for and $1 is the person asking.
 _WORKSPACE = ("({w}.user_id = $1 OR EXISTS (SELECT 1 FROM workspace_shares s"
@@ -43,9 +44,10 @@ def person_asking() -> str | None:
     return _asking.get()
 
 
-_NAMED = re.compile(r"(?:^|_)(workspace|folder|meeting|document|doc|research|job|chat_session)_ids?$")
+_NAMED = re.compile(r"(?:^|_)(workspace|folder|meeting|document|doc|research|job|chat_session|todo)_ids?$")
 _FORMS = ("multipart/form-data", "application/x-www-form-urlencoded")
 _whole_number = TypeAdapter(int)
+_LARGEST_NUMBER = 2**31 - 1  # what an id column holds
 
 
 def kind_of(name: str) -> str | None:
@@ -87,6 +89,45 @@ async def readable(pool, kind: str, numbers) -> set[int]:
     return {row["id"] for row in rows}
 
 
+async def meetings_of_todos(conn, todo_ids) -> dict[str, set[int]]:
+    """The meetings each of these to-dos is a sentence out of. Empty only for one that is there and was typed by hand.
+
+    Number 0 is a meeting nobody may read. It stands for what cannot be worked out, so that this never counts as typed.
+    """
+    places: dict[str, tuple[str, int, int | None]] = {}
+    found: dict[str, set[int]] = {}
+    for todo_id in set(todo_ids):
+        try:
+            source, number, place = parse_workspace_todo_id(todo_id)
+        except ValueError:
+            number = 0
+        if 0 < number <= _LARGEST_NUMBER:
+            places[todo_id] = (source, number, place)
+        else:
+            found[todo_id] = {0}
+    asked: dict[str, set[int]] = {"manual": set(), "meeting": set()}
+    for source, number, _ in places.values():
+        asked[source].add(number)
+    typed = {row["id"]: row for row in await conn.fetch(
+        "SELECT id, source_type, source_meeting_id FROM workspace_todos WHERE id = ANY($1::int[])",
+        list(asked["manual"]),
+    )} if asked["manual"] else {}
+    listed = {row["id"]: len(meeting_todos_payload(dict(row))) for row in await conn.fetch(
+        "SELECT id, date, action_items, todos FROM meetings WHERE id = ANY($1::int[])",
+        list(asked["meeting"]),
+    )} if asked["meeting"] else {}
+    for todo_id, (source, number, place) in places.items():
+        if source == "meeting":
+            found[todo_id] = {number} if 0 <= place < listed.get(number, 0) else {number, 0}
+            continue
+        row = typed.get(number)
+        if row and row["source_meeting_id"]:
+            found[todo_id] = {row["source_meeting_id"]}
+        else:
+            found[todo_id] = set() if row and row["source_type"] == "manual" else {0}
+    return found
+
+
 async def _must_reach(pool, user_id: str | None, kind: str, numbers: set[int], change: bool = False) -> None:
     table, rule = RULES[kind][0], _rule(kind, change)
     places = ", ".join(f"${place}" for place in range(2, len(numbers) + 2))
@@ -114,7 +155,16 @@ async def check_sent(connection: HTTPConnection, sent) -> None:
 
 async def _check(connection: HTTPConnection, fields, change: bool = False) -> None:
     for kind, value in fields:
-        numbers = _numbers(value) if kind else None
+        if kind == "todo":
+            named = [item for item in (value if isinstance(value, list) else [value]) if isinstance(item, str)]
+            if not named:
+                continue
+            async with connection.app.state.db_pool.acquire() as conn:
+                meetings = await meetings_of_todos(conn, named)
+            # Without a known meeting there is nobody to refuse for here: the route answers for such a to-do.
+            kind, numbers = "meeting", set().union(*meetings.values()) - {0}
+        else:
+            numbers = _numbers(value) if kind else None
         if numbers:
             await _must_reach(connection.app.state.db_pool, connection.state.user_id, kind, numbers, change)
 
