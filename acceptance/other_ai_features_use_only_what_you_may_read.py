@@ -23,6 +23,7 @@ import sys
 import tempfile
 import threading
 import types
+import uuid
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlencode
@@ -390,6 +391,8 @@ async def saved_chats(app):
 
 HIDDEN = "something you can't open"
 UNKNOWN = "can't tell what it was based on"
+CLOSED_TITLES = {HIDDEN: f"Research, hidden because it used {HIDDEN}",
+                 UNKNOWN: f"Research, hidden because we {UNKNOWN}"}
 EVERY_WAY_TO_USE_RESEARCH = ("chat", "voice", "older generate", "document from a chat", "live questions", "research")
 
 
@@ -406,14 +409,25 @@ async def look_at_research(app, person, place, number):
     return pages
 
 
-async def research_is_closed(app, person, place, number, private, label, why):
-    """The person is told why it is hidden, and no page and no AI feature gives it away."""
+def one_of(pages, number):
+    """This research as the list and as its own page give it."""
+    return {"list": next(item for item in json.loads(pages["list"]) if item["id"] == number),
+            "single": json.loads(pages["single"])}
+
+
+async def research_is_closed(app, person, place, number, private, label, why, typed=None):
+    """The person is told why it is hidden, and no page and no AI feature gives it away.
+
+    typed is what this person typed as the topic on the research page; nobody else is given it.
+    """
     pages = await look_at_research(app, person, place, number)
     for name, text in pages.items():
         say(f"{label}, {name}, {person}: {told(private, text) or 'none'}", not told(private, text))
-    for name in ("list", "single"):
-        say(f"{label}, {name}, {person} sees the typed topic, and why it is hidden",
-            ASK in pages[name] and why in json.dumps(json.loads(pages[name]), ensure_ascii=False))
+    for name, item in one_of(pages, number).items():
+        say(f"{label}, {name}, {person} sees a neutral line, the date and why it is hidden",
+            item["title"] == CLOSED_TITLES[why] and bool(item["created_at"]) and why in item["summary"])
+        say(f"{label}, {name}, {person} {'sees' if typed else 'does not see'} the topic",
+            item["topic"] == typed if typed else not item["topic"])
     for feature in EVERY_WAY_TO_USE_RESEARCH:
         chat = await app.chat(person, place)
         _, text, sent = await use(app, person, feature, place, chat, {"research": (number, "")})
@@ -515,6 +529,85 @@ async def saved_live_and_research(app):
     say(f"hidden research can still be deleted: {status}", status == 200)
 
 
+async def make_with_words(app):
+    """Ann's report on her document, with one private word only in its title and one only in the topic she typed."""
+    saved = await Saved().make(app, MOVED)
+    words = {name: (0, f"private-{name}-{uuid.uuid4().hex[:8]}") for name in ("title", "topic")}
+    topic = f"Look into {words['topic'][1]}"
+    document = saved.private["document"][0]
+    await app.ask("ann", "POST", f"/workspaces/{saved.place}/research", {"topic": topic, "document_ids": [document]})
+    number = await app.sql("SELECT max(id) FROM research_sessions WHERE workspace_id = $1", saved.place)
+    await in_every_table(app, saved.place, number, {})
+    await app.sql("UPDATE research_sessions SET title = $1 WHERE id = $2", f"About {words['title'][1]}", number)
+    return saved, number, words, topic
+
+
+async def in_the_pickers(app, person, place, words, label):
+    """A Generate task offers research, and suggests some of it by itself."""
+    _, made, _ = await app.ask(person, "POST", f"/workspaces/{place}/todos", {"task": f"Look into {TYPED}"})
+    base = f"/workspaces/{place}/generate/tasks"
+    _, text, sent = await app.ask(person, "POST", base, {"todo_id": json.loads(made)["todo"]["id"]})
+    number = json.loads(text)["id"]
+    everything = text + sent + "".join((await app.ask(person, "GET", f"{base}/{number}"))[1:])
+    for step in ("research", "questions"):
+        everything += "".join((await app.ask(person, "POST", f"{base}/{number}/{step}", {}))[1:])
+    say(f"{label}, offered in a task to {person}: {told(words, everything) or 'none'}",
+        '"available_research"' in everything and not told(words, everything))
+
+
+async def titles_and_topics(app):
+    """The AI wrote the title from the report, and a topic can repeat what it is about: both are hidden with it."""
+    saved, number, words, topic = await make_with_words(app)
+    place = saved.place
+    pages = await look_at_research(app, "bob", place, number)
+    say("titles and topics, before: Bob sees both", all(len(told(words, pages[name])) == 2 for name in ("list", "single")))
+    before = one_of(pages, number)["list"]["created_at"]
+    await saved.lose()
+    await research_is_closed(app, "bob", place, number, words, "titles and topics, moved away", HIDDEN)
+    await in_the_pickers(app, "bob", place, words, "titles and topics, moved away")
+    after = one_of(await look_at_research(app, "bob", place, number), number)["list"]
+    say("titles and topics, moved away: the date stays", after["created_at"] == before)
+    pages = await look_at_research(app, "ann", place, number)
+    say("titles and topics, moved away: Ann may still read it, title and topic included",
+        all(len(told(words, pages[name])) == 2 for name in ("list", "single")))
+    say("titles and topics: the page is not told who typed it", "asked_by" not in str(pages))
+    held = await app.sql("SELECT title || topic FROM research_sessions WHERE id = $1", number)
+    say("titles and topics: both are still in the database", len(told(words, held)) == 2)
+
+    # Ann loses it too. She typed the topic, so she keeps that; the title is the AI's.
+    await app.sql("DELETE FROM documents WHERE id = $1", saved.private["document"][0])
+    title = {"title": words["title"]}
+    await research_is_closed(app, "ann", place, number, title, "titles and topics, deleted", HIDDEN, typed=topic)
+    await in_the_pickers(app, "ann", place, words, "titles and topics, deleted")
+    for feature in EVERY_WAY_TO_USE_RESEARCH:
+        _, _, sent = await use(app, "ann", feature, place, await app.chat("ann", place), {"research": (number, "")})
+        say(f"titles and topics, deleted, sent for Ann by {feature}: {told(words, sent) or 'none'}", not told(words, sent))
+    await research_is_closed(app, "bob", place, number, words, "titles and topics, deleted", HIDDEN)
+
+
+async def topics_from_a_task(app):
+    """The app builds this topic from the text of the to-do. Nobody typed it there, so nobody gets it while hidden."""
+    saved = await Saved().make(app, MOVED)
+    place = saved.place
+    words = {"to-do": (0, f"private-todo-{uuid.uuid4().hex[:8]}")}
+    _, made, _ = await app.ask("ann", "POST", f"/workspaces/{place}/todos", {"task": f"Write {words['to-do'][1]}"})
+    todo = json.loads(made)["todo"]["id"]
+    base = f"/workspaces/{place}/generate/tasks"
+    task = json.loads((await app.ask("ann", "POST", base, {"todo_id": todo}))[1])["id"]
+    await app.ask("ann", "PATCH", f"{base}/{task}", {"selected_document_ids": [saved.private["document"][0]]})
+    for step, body in (("research", {}), ("questions", None), ("question-research", {"question_key": "risk"})):
+        await app.ask("ann", "POST", f"{base}/{task}/{step}", body)
+    made_by_it = [item["id"] for item in json.loads((await look_at_research(app, "ann", place, 0))["list"])
+                  if told(words, json.dumps(item))]
+    say(f"topics from a task: {len(made_by_it)} reports repeat the to-do", len(made_by_it) >= 2)
+    for number in made_by_it:
+        await in_every_table(app, place, number, {})
+    await app.sql("DELETE FROM documents WHERE id = $1", saved.private["document"][0])
+    for number in made_by_it:
+        for person in ("ann", "bob"):
+            await research_is_closed(app, person, place, number, words, "topics from a task", HIDDEN)
+
+
 async def shared_outside(app):
     """Cid is in none of Ann's workspaces. A report shared with him says something only while its sources are his too."""
     saved = await Saved().make(app, MOVED)
@@ -534,7 +627,8 @@ async def shared_outside(app):
         text = (await look_at_research(app, "cid", own, number))
         say(f"shared outside, {when}, on the pages: {told(private, str(text)) or 'none'}", not told(private, str(text)))
         shown = json.dumps(json.loads(text["library"])["shared"], ensure_ascii=False)
-        say(f"shared outside, {when}: Cid sees the typed topic, and why it is hidden", ASK in shown and HIDDEN in shown)
+        say(f"shared outside, {when}: Cid sees a neutral line, why it is hidden, and not the topic",
+            CLOSED_TITLES[HIDDEN] in shown and ASK not in shown)
         for feature in EVERY_WAY_TO_USE_RESEARCH:
             chat = await app.chat("cid", own)
             _, answer, sent = await use(app, "cid", feature, own, chat, {"research": (number, "")})
@@ -677,8 +771,12 @@ async def research_from_before(app):
     place, private = saved.place, {kind: saved.private[kind] for kind in ("meeting", "document")}
     await use(app, "ann", "research", place, None, private)
     number = await newest_research(app, place)
+    # Both may still read what it was made from, and every chat names the files of its workspace. So the word looked for
+    # is in the report alone.
+    private = {"report": (0, f"only-in-the-report-{number}-7c1e5a")}
+    await app.sql("UPDATE research_sessions SET summary = $2, content = $2 WHERE id = $1", number, private["report"][1])
     await in_every_table(app, place, number, private)
-    await app.sql("UPDATE research_sessions SET built_from = NULL WHERE id = $1", number)
+    await app.sql("UPDATE research_sessions SET built_from = NULL, asked_by = NULL WHERE id = $1", number)
     await start_again(app)
     for person in ("ann", "bob"):
         await research_is_closed(app, person, place, number, private, "research from before", UNKNOWN)
@@ -755,7 +853,8 @@ async def run(folder, database):
     await app.sql("ALTER TABLE workspaces ALTER COLUMN colossus_deployment_id SET DEFAULT gen_random_uuid()::text")
     only = sys.argv[1:]
     for part in (named_by_number, one_item, open_answers_stay, picked_item_deleted, typed_questions, saved_chats, research_in_a_chat,
-                 saved_live_and_research, shared_outside, built_on_research, spoken_words, live_answers_from_before,
+                 saved_live_and_research, titles_and_topics, topics_from_a_task, shared_outside, built_on_research,
+                 spoken_words, live_answers_from_before,
                  research_from_before, earlier_research_is_used, chats_from_before):
         if not only or part.__name__ in only:
             await part(app)
