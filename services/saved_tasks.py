@@ -48,6 +48,14 @@ class Reach:
     def allows(self, kind: str, number: int) -> bool:
         return number in self.may[kind] and (kind != "research" or self.covers(self.research.get(number)))
 
+    def record(self, meetings, documents, research) -> dict[str, list[int]]:
+        """What an answer made from these picks came from. A pick already deleted adds nothing to an answer."""
+        return union(
+            {"meeting": self.exist["meeting"].intersection(meetings),
+             "document": self.exist["document"].intersection(documents)},
+            *(self.research.get(number) for number in research),
+        )
+
 
 async def reach_of(pool, tasks: list[dict[str, Any]], records=(), research_ids=()) -> Reach:
     """Look up everything these tasks and records point at, once per kind."""

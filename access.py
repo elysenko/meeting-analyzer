@@ -37,6 +37,12 @@ SHAREABLE = ("document", "meeting", "research")  # one by one, for reading only
 # Work a route starts, and an answer it streams, still know who asked. Nobody known: nothing may be read.
 _asking: ContextVar[str | None] = ContextVar("person_asking", default=None)
 
+
+def person_asking() -> str | None:
+    """Who the work running now is for, to note down who typed something."""
+    return _asking.get()
+
+
 _NAMED = re.compile(r"(?:^|_)(workspace|folder|meeting|document|doc|research|job|chat_session)_ids?$")
 _FORMS = ("multipart/form-data", "application/x-www-form-urlencoded")
 _whole_number = TypeAdapter(int)

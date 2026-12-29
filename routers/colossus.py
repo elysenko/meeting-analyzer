@@ -18,7 +18,7 @@ import logging
 
 from fastapi import APIRouter, HTTPException, Request
 
-from services import colossus_svc
+from services import chat_svc, colossus_svc
 from services.colossus_svc import ColossusError
 
 router = APIRouter()
@@ -230,13 +230,13 @@ async def workspace_chat_colossus_send(request: Request, workspace_id: int, sess
     load the transcript, distill {title, content} with the workspace's own LLM — phrased
     for the linked project's LIVE currentStep (spec -> specification, else implementation
     plan) — then forward through the existing idempotent /colossus-send pipe.
-    Idempotency-Key = sha256(ws:sid:message_count): retrying the same discussion state
-    replays the original send instead of duplicating it.
+    Only what the person asking may read is sent, so the Idempotency-Key is
+    sha256(ws:sid:person:line_count): retrying the same discussion state replays that
+    person's original send instead of duplicating it.
     """
     import hashlib
     from main_live import (
-        app, _ensure_user_workspace, _get_workspace_chat_session,
-        _list_chat_session_messages, _get_workspace_llm_preferences, _resolve_task_llm,
+        app, _ensure_user_workspace, _get_workspace_llm_preferences, _resolve_task_llm,
     )
     from llm import _call_llm_runner_json
     await _ensure_user_workspace(request, workspace_id)
@@ -249,9 +249,9 @@ async def workspace_chat_colossus_send(request: Request, workspace_id: int, sess
     dep = ws["colossus_deployment_id"] if ws else None
     if not dep:
         raise HTTPException(status_code=400, detail="Workspace is not linked to a Colossus project — link one in Settings first")
-    session = await _get_workspace_chat_session(workspace_id, session_id)
-    messages = await _list_chat_session_messages(workspace_id, session_id)
-    turns = [m for m in messages if (m.get("content") or "").strip()]
+    pool = app.state.db_pool
+    session = await chat_svc.get_workspace_chat_session(pool, workspace_id, session_id)
+    turns, _ = await chat_svc.chat_history_for_ai(pool, workspace_id, session_id)
     if not turns:
         raise HTTPException(status_code=400, detail="This discussion has no messages to send yet")
 
@@ -262,7 +262,7 @@ async def workspace_chat_colossus_send(request: Request, workspace_id: int, sess
     current_step = ((live.get("project") or {}).get("currentStep")) or "spec"
     artifact = "product specification" if current_step == "spec" else "implementation plan"
 
-    transcript = "\n".join(f"{m.get('role','user')}: {m.get('content','')}" for m in turns)[-24000:]
+    transcript = "\n".join(f"{m['role']}: {m['content']}" for m in turns)[-24000:]
     prompt = f"""You are distilling a meeting/workspace discussion into a {artifact} for the software project "{ws['colossus_project_name'] or 'linked project'}".
 
 Discussion transcript (oldest first):
@@ -288,7 +288,7 @@ Return ONLY valid JSON with:
     if not content:
         raise HTTPException(status_code=502, detail="Distillation produced no content — try again")
 
-    key = hashlib.sha256(f"{workspace_id}:{session_id}:{len(messages)}".encode()).hexdigest()
+    key = hashlib.sha256(f"{workspace_id}:{session_id}:{_uid(request)}:{len(turns)}".encode()).hexdigest()
     try:
         result = await colossus_svc.send_with_key(token, dep, current_step, title, content, key)
     except ColossusError as exc:

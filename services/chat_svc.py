@@ -14,13 +14,14 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from access import readable
+from access import person_asking, readable
 from config import (
     APP_PATH_PREFIX,
     CHAT_SESSION_TITLE_LIMIT,
     DEFAULT_CHAT_SESSION_TITLE,
     KEYCLOAK_CALLBACK_URL,
 )
+from services.saved_tasks import Reach, reach_of, record_of, union
 from services.text_svc import _render_markdown_html, _render_plaintext_html, _json_list, _esc_xml
 
 logger = logging.getLogger("meeting-analyzer")
@@ -51,6 +52,14 @@ CHAT_SYSTEM_PROMPT = (
     "conversation. When the requested file is absent from <available_documents>, say so "
     "and offer to generate it rather than constructing a URL."
 )
+
+# ---------------------------------------------------------------------------
+# What stands in for a line that is left out
+# ---------------------------------------------------------------------------
+
+HIDDEN_ANSWER = "This answer is hidden because it may use something you can't open."
+HIDDEN_OLDER_ANSWER = "This older answer is hidden because we can't tell what it was based on."
+LEFT_OUT_QUESTION = "(A question that is left out here.)"
 
 # ---------------------------------------------------------------------------
 # Synthesis intent detection
@@ -134,6 +143,24 @@ def chat_session_title_is_default(title: str | None) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _hidden_text(role: str | None, record: dict[str, list[int]] | None, reach: Reach) -> str | None:
+    """What the person asking sees in place of this line, or None when it is shown."""
+    if role != "assistant" or reach.covers(record):
+        return None
+    return HIDDEN_OLDER_ANSWER if record is None else HIDDEN_ANSWER
+
+
+async def _sessions_with_preview(pool, rows) -> list[dict[str, Any]]:
+    sessions = [dict(row) for row in rows]
+    records = [record_of(session.pop("last_built_from")) for session in sessions]
+    reach = await reach_of(pool, [], records)
+    for session, record in zip(sessions, records):
+        hidden = _hidden_text(session.pop("last_role"), record, reach)
+        if hidden:
+            session["last_message_preview"] = hidden
+    return [serialize_chat_session(session) for session in sessions]
+
+
 async def list_workspace_chat_sessions(pool, workspace_id: int) -> list[dict[str, Any]]:
     async with pool.acquire() as conn:
         rows = await conn.fetch(
@@ -151,7 +178,7 @@ async def list_workspace_chat_sessions(pool, workspace_id: int) -> list[dict[str
             last_msgs AS (
               SELECT DISTINCT ON (chat_session_id)
                 chat_session_id,
-                LEFT(content, 180) AS last_message_preview
+                LEFT(content, 180) AS last_message_preview, role, built_from
               FROM workspace_chat_messages
               WHERE chat_session_id IN (SELECT id FROM session_ids)
               ORDER BY chat_session_id, id DESC
@@ -159,7 +186,8 @@ async def list_workspace_chat_sessions(pool, workspace_id: int) -> list[dict[str
             SELECT s.id, s.workspace_id, s.title, s.archived, s.created_at, s.updated_at,
                    s.context_meeting_ids, s.context_document_ids, s.context_research_ids,
                    COALESCE(mc.message_count, 0)::int AS message_count,
-                   COALESCE(lm.last_message_preview, '') AS last_message_preview
+                   COALESCE(lm.last_message_preview, '') AS last_message_preview,
+                   lm.role AS last_role, lm.built_from AS last_built_from
             FROM workspace_chat_sessions s
             LEFT JOIN msg_counts mc ON mc.chat_session_id = s.id
             LEFT JOIN last_msgs   lm ON lm.chat_session_id = s.id
@@ -168,7 +196,7 @@ async def list_workspace_chat_sessions(pool, workspace_id: int) -> list[dict[str
             """,
             workspace_id,
         )
-    return [serialize_chat_session(row) for row in rows]
+    return await _sessions_with_preview(pool, rows)
 
 
 async def get_workspace_chat_session(pool, workspace_id: int, session_id: int) -> dict[str, Any]:
@@ -182,14 +210,16 @@ async def get_workspace_chat_session(pool, workspace_id: int, session_id: int) -
                      FROM workspace_chat_messages m
                      WHERE m.chat_session_id = s.id
                    ), 0)::int AS message_count,
-                   COALESCE((
-                     SELECT LEFT(m2.content, 180)
-                     FROM workspace_chat_messages m2
-                     WHERE m2.chat_session_id = s.id
-                     ORDER BY m2.id DESC
-                     LIMIT 1
-                   ), '') AS last_message_preview
+                   COALESCE(LEFT(lm.content, 180), '') AS last_message_preview,
+                   lm.role AS last_role, lm.built_from AS last_built_from
             FROM workspace_chat_sessions s
+            LEFT JOIN LATERAL (
+              SELECT m2.content, m2.role, m2.built_from
+              FROM workspace_chat_messages m2
+              WHERE m2.chat_session_id = s.id
+              ORDER BY m2.id DESC
+              LIMIT 1
+            ) lm ON TRUE
             WHERE s.workspace_id = $1 AND s.id = $2 AND NOT s.archived
             """,
             workspace_id,
@@ -197,7 +227,7 @@ async def get_workspace_chat_session(pool, workspace_id: int, session_id: int) -
         )
     if not row:
         raise HTTPException(status_code=404, detail="Chat session not found.")
-    return serialize_chat_session(row)
+    return (await _sessions_with_preview(pool, [row]))[0]
 
 
 async def get_latest_workspace_chat_session(pool, workspace_id: int) -> dict[str, Any] | None:
@@ -305,11 +335,12 @@ async def delete_all_workspace_chat_sessions(pool, workspace_id: int) -> None:
         )
 
 
-async def list_chat_session_messages(pool, workspace_id: int, session_id: int) -> list[dict[str, Any]]:
+async def _saved_lines(pool, workspace_id: int, session_id: int) -> list[dict[str, Any]]:
+    """The lines of a chat, each with the text that hides it from the person asking, or None, in "hidden"."""
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             """
-            SELECT id, workspace_id, chat_session_id, role, content, attachment_ids, created_at
+            SELECT id, workspace_id, chat_session_id, role, content, attachment_ids, created_at, built_from, asked_by
             FROM workspace_chat_messages
             WHERE workspace_id = $1 AND chat_session_id = $2
             ORDER BY id ASC
@@ -317,7 +348,95 @@ async def list_chat_session_messages(pool, workspace_id: int, session_id: int) -
             workspace_id,
             session_id,
         )
-    return [serialize_chat_message(row) for row in rows]
+    lines = [{**dict(row), "built_from": record_of(row["built_from"])} for row in rows]
+    reach = await reach_of(pool, [], [line["built_from"] for line in lines])
+    for line in lines:
+        line["hidden"] = _hidden_text(line["role"], line["built_from"], reach)
+    return lines
+
+
+async def list_chat_session_messages(pool, workspace_id: int, session_id: int) -> list[dict[str, Any]]:
+    shown = []
+    for line in await _saved_lines(pool, workspace_id, session_id):
+        hidden = line.pop("hidden")
+        del line["built_from"], line["asked_by"]
+        if hidden:
+            line.update(content=hidden, attachment_ids=[], hidden=True)
+        shown.append(serialize_chat_message(line))
+    return shown
+
+
+def _typed_by(line: dict[str, Any], person: str | None) -> bool:
+    return person is not None and line["asked_by"] == person
+
+
+def _without_left_out(lines: list[tuple[bool, dict[str, Any]]]) -> list[dict[str, Any]]:
+    """The lines to keep. The AI service wants a question before an answer, so one left out there gets a stand-in."""
+    kept: list[dict[str, Any]] = []
+    question_missing = False
+    for keep, line in lines:
+        if line["role"] == "user":
+            question_missing = not keep
+        elif keep and line["role"] == "assistant" and question_missing:
+            kept.append({"role": "user", "content": LEFT_OUT_QUESTION})
+            question_missing = False
+        if keep:
+            kept.append(line)
+    return kept
+
+
+async def chat_history_for_ai(
+    pool, workspace_id: int, session_id: int,
+) -> tuple[list[dict[str, Any]], dict[str, list[int]]]:
+    """What was said in a chat, as far as it may go to the AI for the person asking, and what its answers came from."""
+    person = person_asking()
+    lines, records = [], []
+    for line in await _saved_lines(pool, workspace_id, session_id):
+        if line["role"] not in ("user", "assistant") or not line["content"].strip():
+            continue
+        answer = line["role"] == "assistant"
+        keep = not line["hidden"] if answer else _typed_by(line, person)
+        if keep and answer:
+            records.append(line["built_from"])
+        lines.append((keep, {"role": line["role"], "content": line["content"]}))
+    return _without_left_out(lines), union(*records)
+
+
+def _text_of(content: Any) -> str:
+    """The words of a line, which can also hold pictures."""
+    if isinstance(content, list):
+        content = " ".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+    return (content or "").strip()
+
+
+async def _page_lines_for_ai(
+    pool, workspace_id: int, session_id: int, messages: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, list[int]]]:
+    """The same as chat_history_for_ai, for lines the page sent: a page left open still holds what is hidden by now."""
+    person = person_asking()
+    answers: dict[str, dict[str, list[int]]] = {}
+    typed: dict[str, bool] = {}
+    for line in await _saved_lines(pool, workspace_id, session_id):
+        text = line["content"].strip()
+        if line["role"] == "user":
+            typed[text] = typed.get(text, False) or _typed_by(line, person)
+        elif line["role"] == "assistant" and not line["hidden"]:
+            answers.setdefault(text, line["built_from"])
+    asked_now = max((at for at, line in enumerate(messages) if line["role"] == "user"), default=None)
+    lines, records = [], []
+    for at, line in enumerate(messages):
+        text, keep = _text_of(line["content"]), True
+        if line["role"] == "assistant":
+            # Saved answers went through this too.
+            text = (await sanitize_assistant_links(pool, workspace_id, text)).strip()
+            keep = text in answers
+            if keep:
+                records.append(answers[text])
+            line = {"role": "assistant", "content": text}
+        elif line["role"] == "user" and at != asked_now:
+            keep = typed.get(text, True)
+        lines.append((keep, line))
+    return _without_left_out(lines), union(*records)
 
 
 # ---------------------------------------------------------------------------
@@ -393,7 +512,9 @@ async def append_chat_session_message(
     role: str,
     content: str,
     attachment_ids: list[dict] | None = None,
+    built_from: dict[str, list[int]] | None = None,
 ) -> dict[str, Any]:
+    """Save a line. An answer saved without built_from is hidden from everybody."""
     if role == "assistant" and content:
         content = await sanitize_assistant_links(pool, workspace_id, content)
     async with pool.acquire() as conn:
@@ -411,8 +532,9 @@ async def append_chat_session_message(
                 raise HTTPException(status_code=404, detail="Chat session not found.")
             row = await conn.fetchrow(
                 """
-                INSERT INTO workspace_chat_messages (workspace_id, chat_session_id, role, content, attachment_ids)
-                VALUES ($1, $2, $3, $4, $5)
+                INSERT INTO workspace_chat_messages
+                    (workspace_id, chat_session_id, role, content, attachment_ids, built_from, asked_by)
+                VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)
                 RETURNING id, workspace_id, chat_session_id, role, content, attachment_ids, created_at
                 """,
                 workspace_id,
@@ -420,6 +542,8 @@ async def append_chat_session_message(
                 role,
                 content,
                 json.dumps(attachment_ids or []),
+                json.dumps(built_from) if role == "assistant" and built_from is not None else None,
+                person_asking() if role == "user" else None,
             )
             next_title = None
             if role == "user" and chat_session_title_is_default(session_row["title"]):
@@ -826,10 +950,21 @@ async def prepare_chat_turn_request(
                 [m.get("role") for m in normalized_messages])
     warned = False
     system_prompt = (system or "").strip() or None
-    meeting_ids = meeting_ids or []
-    include_transcripts = include_transcripts or []
-    include_document_ids = include_document_ids or []
-    include_research_ids = include_research_ids or []
+    # Looked up before the AI is asked, so an answer finished after access was lost is hidden too.
+    reach = await reach_of(
+        pool, [],
+        [{"meeting": [*(meeting_ids or []), *(include_transcripts or [])], "document": include_document_ids or []}],
+        include_research_ids or [],
+    )
+    meeting_ids = [number for number in meeting_ids or [] if reach.allows("meeting", number)]
+    include_transcripts = [number for number in include_transcripts or [] if reach.allows("meeting", number)]
+    include_document_ids = [number for number in include_document_ids or [] if reach.allows("document", number)]
+    include_research_ids = [number for number in include_research_ids or [] if reach.allows("research", number)]
+    built_from = reach.record([*meeting_ids, *include_transcripts], include_document_ids, include_research_ids)
+    if workspace_id is not None and chat_session_id is not None:
+        normalized_messages, earlier = await _page_lines_for_ai(
+            pool, workspace_id, chat_session_id, normalized_messages)
+        built_from = union(built_from, earlier)
     if not system_prompt:
         if meeting_ids or include_document_ids or include_research_ids:
             system_prompt, warned = await build_chat_system_prompt(
@@ -859,10 +994,7 @@ async def prepare_chat_turn_request(
         (item["content"] for item in reversed(normalized_messages) if item.get("role") == "user"),
         None,
     )
-    _latest_text_for_intent = (
-        " ".join(b.get("text", "") for b in _latest_for_intent if isinstance(b, dict) and b.get("type") == "text").strip()
-        if isinstance(_latest_for_intent, list) else (_latest_for_intent or "")
-    )
+    _latest_text_for_intent = _text_of(_latest_for_intent)
     if (
         system_prompt
         and _synthesis_source_count >= 3
@@ -881,12 +1013,7 @@ async def prepare_chat_turn_request(
         (item["content"] for item in reversed(normalized_messages) if item.get("role") == "user"),
         None,
     )
-    if isinstance(latest_user_message_raw, list):
-        latest_user_message = " ".join(
-            b.get("text", "") for b in latest_user_message_raw if isinstance(b, dict) and b.get("type") == "text"
-        ).strip() or None
-    else:
-        latest_user_message = latest_user_message_raw
+    latest_user_message = _text_of(latest_user_message_raw) or None
 
     if latest_user_message and workspace_id is not None and (meeting_ids or include_document_ids or include_research_ids):
         try:
@@ -935,4 +1062,5 @@ async def prepare_chat_turn_request(
         "system_prompt": system_prompt,
         "warned": warned,
         "latest_user_message": latest_user_message,
+        "built_from": built_from,
     }
