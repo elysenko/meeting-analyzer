@@ -21,16 +21,18 @@ MAIN = ast.parse((ROOT / "main_live.py").read_text(encoding="utf-8"))
 # Numbers the routes check themselves, always together with the workspace or the person asking.
 CHECKED_BY_THE_ROUTE = {
     "task_id", "run_id", "event_id", "session_id", "attachment_id", "attachment_ids", "share_id", "sub_id",
-    "active_run_id", "content_id", "todo_id", "include_todo_ids", "selected_todo_ids", "target_user_id", "user_id",
+    "active_run_id", "content_id", "target_user_id", "user_id",
 }
 # Ann owns everything numbered 1 to 9. Cam shares her workspace; Dan was given meeting 2, document 1 and research 1.
 # Meeting 3 has no owner. Bob has workspace 10 and meeting 10. Meeting 5 was deleted.
+# To-do 1 was typed, 2 and 3 come from meetings 1 and 10, 4 lost its link. Meetings 1 and 10 list one to-do each.
 DATA = """
 CREATE TABLE workspaces (id INTEGER, user_id TEXT);
 CREATE TABLE workspace_shares (workspace_id INTEGER, user_id TEXT);
 CREATE TABLE workspace_folders (id INTEGER, user_id TEXT);
 CREATE TABLE content_shares (content_type TEXT, content_id INTEGER, shared_with_user_id TEXT);
-CREATE TABLE meetings (id INTEGER, workspace_id INTEGER, user_id TEXT);
+CREATE TABLE meetings (id INTEGER, workspace_id INTEGER, user_id TEXT, date TEXT, action_items TEXT, todos TEXT);
+CREATE TABLE workspace_todos (id INTEGER, source_type TEXT, source_meeting_id INTEGER);
 CREATE TABLE documents (id INTEGER, workspace_id INTEGER, user_id TEXT);
 CREATE TABLE upload_jobs (id INTEGER, workspace_id INTEGER, user_id TEXT);
 CREATE TABLE research_sessions (id INTEGER, workspace_id INTEGER);
@@ -40,7 +42,9 @@ INSERT INTO workspaces VALUES (1, 'ann'), (2, NULL), (10, 'bob');
 INSERT INTO workspace_shares VALUES (1, 'cam');
 INSERT INTO workspace_folders VALUES (1, 'ann'), (10, 'bob');
 INSERT INTO content_shares VALUES ('meeting', 2, 'dan'), ('document', 1, 'dan'), ('research', 1, 'dan');
-INSERT INTO meetings VALUES (1, 1, 'ann'), (2, NULL, 'ann'), (3, NULL, NULL), (10, 10, 'bob');
+INSERT INTO meetings (id, workspace_id, user_id) VALUES (1, 1, 'ann'), (2, NULL, 'ann'), (3, NULL, NULL), (10, 10, 'bob');
+UPDATE meetings SET todos = '[{"task": "Call the bank"}]' WHERE id IN (1, 10);
+INSERT INTO workspace_todos VALUES (1, 'manual', NULL), (2, 'meeting', 1), (3, 'manual', 10), (4, 'meeting', NULL);
 INSERT INTO documents VALUES (1, 1, NULL), (10, 10, NULL);
 INSERT INTO upload_jobs VALUES (1, NULL, 'ann'), (2, 1, 'ann'), (10, 10, 'bob');
 INSERT INTO research_sessions VALUES (1, 1), (10, 10);
@@ -88,10 +92,13 @@ class Pool:
         row = self.db.execute(sql, {str(place): value for place, value in enumerate(values, 1)}).fetchone()
         return row and row[0]
 
-    async def fetch(self, sql, person, numbers):
-        places = ", ".join(str(int(number)) for number in numbers)
-        rows = self.db.execute(sql.replace("= ANY($2::bigint[])", f"IN ({places})"), {"1": person}).fetchall()
-        return [{"id": row[0]} for row in rows]
+    async def fetch(self, sql, *values):
+        """The last value is the list of numbers to look up."""
+        places = ", ".join(str(int(number)) for number in values[-1])
+        found = self.db.execute(re.sub(r"= ANY\(\$\d::\w+\[\]\)", f"IN ({places})", sql),
+                                {str(place): value for place, value in enumerate(values[:-1], 1)})
+        names = [column[0] for column in found.description]
+        return [dict(zip(names, row)) for row in found.fetchall()]
 
 
 class Connection:
@@ -129,7 +136,8 @@ class OtherPeoplesItems(unittest.TestCase):
     def setUp(self):
         self.assertTrue((ROOT / "access.py").is_file(), "there is no shared check")
         fakes = {
-            "config": types.SimpleNamespace(ADMIN_USER_IDS={"boss"}),
+            "config": types.SimpleNamespace(
+                ADMIN_USER_IDS={"boss"}, TODO_STATUS_ALIASES={}, TODO_STATUS_LABELS={}, TODO_STATUS_OPTIONS=()),
             "fastapi": types.SimpleNamespace(HTTPException=HTTPException, Request=Request),
             "fastapi.requests": types.SimpleNamespace(HTTPConnection=Connection),
             "pydantic": types.SimpleNamespace(TypeAdapter=WholeNumber, ValidationError=NotANumber),
@@ -180,6 +188,25 @@ class OtherPeoplesItems(unittest.TestCase):
             self.expect(200, "bob", "POST", sent={name: [10]}, path={name: "10"}, query=[(name, "10")])
         self.expect(404, "bob", "POST", sent={"session_id": 1})  # a live session
         self.expect(404, "bob", "POST", sent={"meeting_ids": [1]}, kind="text/plain")
+
+    def test_a_to_do_out_of_somebody_elses_meeting_is_refused_like_the_meeting(self):
+        for todo in ("meeting:1:0", "1:1", "meeting:1:7", "manual:2"):
+            self.expect(404, "bob", "PATCH", path={"todo_id": todo})
+            for name in ("todo_id", "include_todo_ids", "selected_todo_ids"):
+                self.expect(404, "bob", "POST", sent={name: ["manual:1", todo]})
+                self.expect(200, "cam", "POST", sent={name: todo})
+        for todo in ("manual:1", "manual:3", "manual:4", "manual:99", "meeting:10:0", "meeting:5:0", "nonsense", 7, None):
+            self.expect(200, "bob", "POST", sent={"selected_todo_ids": [todo]})
+
+    def test_only_a_to_do_that_is_there_and_was_typed_comes_from_no_meeting(self):
+        known = {
+            "manual:1": set(), "manual:2": {1}, "manual:3": {10}, "manual:4": {0}, "manual:99": {0},
+            "meeting:1:0": {1}, "1:1": {1}, "meeting:1:1": {1, 0}, "meeting:1:-1": {1, 0}, "meeting:5:0": {5, 0},
+            "manual:0": {0}, f"manual:{2 ** 31}": {0}, f"meeting:{2 ** 70}:0": {0}, "manual:x": {0}, "meeting:1": {0},
+            "nonsense": {0}, "": {0},
+        }
+        self.assertEqual(asyncio.run(self.access.meetings_of_todos(self.pool, known)), known)
+        self.assertEqual(asyncio.run(self.access.meetings_of_todos(self.pool, [])), {})
 
     def test_linking_needs_an_item_you_can_read(self):
         for who, status in (("ann", 200), ("dan", 200), ("bob", 404)):

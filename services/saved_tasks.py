@@ -5,23 +5,27 @@ when the task is opened later, so everything that reads a saved task goes throug
 changed by it: what is left out comes back when the person may read it again.
 
 built_from, on a run, a research item and an assistant line, says what the AI-made text came from: kind -> numbers.
+A to-do has its id there, next to the meetings it came from at that time: a deleted one leaves no trace in those.
 """
 import json
 from datetime import datetime, timezone
 from typing import Any
 
-from access import RULES, readable
+from access import RULES, meetings_of_todos, readable
 
 PICKS = {
     "selected_meeting_ids": "meeting",
     "selected_document_ids": "document",
     "selected_research_ids": "research",
     "related_research_ids": "research",
+    "selected_todo_ids": "todo",
 }
+HIDDEN_TASK_TITLE = "Task, hidden because its to-do is no longer available"
+CLOSED_TASK = "This task can't be opened, because its to-do is no longer available."
 # Older research without a record. What it was made from is known only when none of these traces of a source is there.
 # The first version in this repository, of 23 April 2026, already saved them; of older reports nobody knows.
 _RESEARCH_RECORDS = """
-    SELECT id, COALESCE(built_from, CASE
+    SELECT id, linked_todo_id, COALESCE(built_from, CASE
         WHEN status = 'completed' AND linked_todo_id IS NULL AND created_at >= '2026-04-23T00:00:00Z'
              AND source_document_refs = '[]'::jsonb AND source_research_ids = '[]'::jsonb
              AND (refinement IS NULL OR refinement IN ('{}'::jsonb, 'null'::jsonb))
@@ -46,17 +50,28 @@ def union(*records: dict[str, list[int]] | None) -> dict[str, list[int]]:
     return {kind: sorted(ids) for kind, ids in numbers.items() if ids}
 
 
+def with_todos(record: dict[str, list] | None, todo_ids) -> dict[str, list] | None:
+    """Count the to-dos in for a record from before to-dos were noted down. Not known stays not known."""
+    if record is None or "todo" in record:
+        return record
+    return union(record, {"todo": todo_ids})
+
+
+def todos_in(task: dict[str, Any]) -> list[str]:
+    return [todo_id for todo_id in (task.get("todo_id"), *(task.get("selected_todo_ids") or [])) if todo_id]
+
+
 class Reach:
     """What the person asking may read, of the numbers looked up. research: number -> its record, None when not known."""
 
     def __init__(self, may: dict[str, set[int]], exist: dict[str, set[int]],
-                 research: dict[int, dict[str, list[int]] | None]):
-        self.may, self.exist, self.research = may, exist, research
+                 research: dict[int, dict[str, list[int]] | None], todos: dict[str, set[int]]):
+        self.may, self.exist, self.research, self.todos = may, exist, research, todos
 
     def covers(self, record: dict[str, list[int]] | None) -> bool:
         return record is not None and all(set(ids) <= self.may.get(kind, set()) for kind, ids in record.items())
 
-    def allows(self, kind: str, number: int) -> bool:
+    def allows(self, kind: str, number: int | str) -> bool:
         return number in self.may[kind]
 
     def origin(self, number: int) -> dict[str, list[int]]:
@@ -80,7 +95,8 @@ async def _research_records(pool, numbers: set[int]) -> dict[int, dict[str, list
     while numbers:
         async with pool.acquire() as conn:
             rows = await conn.fetch(_RESEARCH_RECORDS, list(numbers))
-        found = {row["id"]: record_of(row["built_from"]) for row in rows}
+        found = {row["id"]: with_todos(record_of(row["built_from"]), [row["linked_todo_id"]] if row["linked_todo_id"] else [])
+                 for row in rows}
         records.update(found)
         asked |= numbers
         numbers = set(union(*found.values()).get("research", ())) - asked
@@ -89,18 +105,26 @@ async def _research_records(pool, numbers: set[int]) -> dict[int, dict[str, list
 
 async def reach_of(pool, tasks: list[dict[str, Any]], records=(), research_ids=()) -> Reach:
     """Look up everything these tasks and records point at, once per kind."""
-    wanted: dict[str, set[int]] = {"meeting": set(), "document": set(), "research": set(research_ids)}
+    wanted: dict[str, set[int]] = {"meeting": set(), "document": set(), "research": set(research_ids),
+                                   "todo": set()}
     for task in tasks:
         for field, kind in PICKS.items():
             wanted[kind].update(task.get(field) or [])
+        wanted["todo"].update(todos_in(task))
         if task.get("linked_research_id"):
             wanted["research"].add(task["linked_research_id"])
     made_from = [*records, *(record_of(task.get("built_from")) for task in tasks)]
     research = await _research_records(pool, wanted["research"].union(union(*made_from).get("research", ())))
     for kind, ids in union(*made_from, *research.values()).items():
         wanted.setdefault(kind, set()).update(ids)
+    todos: dict[str, set[int]] = {}
+    if wanted["todo"]:
+        async with pool.acquire() as conn:
+            todos = await meetings_of_todos(conn, wanted["todo"])
+        wanted["meeting"].update(*todos.values())
     may = {kind: await readable(pool, kind, ids) for kind, ids in wanted.items() if kind in RULES}
-    exist = {**may, "research": set(research)}
+    may["todo"] = {todo_id for todo_id, meetings in todos.items() if meetings <= may["meeting"]}
+    exist = {**may, "research": set(research), "todo": {todo_id for todo_id, meetings in todos.items() if 0 not in meetings}}
     for kind in ("meeting", "document"):
         closed = wanted[kind] - may[kind]
         if closed:
@@ -108,7 +132,7 @@ async def reach_of(pool, tasks: list[dict[str, Any]], records=(), research_ids=(
                 rows = await conn.fetch(
                     f"SELECT id FROM {RULES[kind][0]} WHERE id = ANY($1::bigint[])", list(closed))
             exist[kind] = may[kind] | {row["id"] for row in rows}
-    reach = Reach(may, exist, research)
+    reach = Reach(may, exist, research, todos)
     # Closing one research item can close another that was made from it.
     while closed := {number for number in may["research"] if not reach.covers(research.get(number))}:
         may["research"] -= closed
@@ -127,6 +151,7 @@ def _sources(task: dict[str, Any], reach: Reach) -> dict[str, list[int]]:
     research = [*task["selected_research_ids"], *task["related_research_ids"], task.get("linked_research_id")]
     return union(
         {"meeting": task["selected_meeting_ids"], "document": task["selected_document_ids"]},
+        *({"todo": [todo_id], "meeting": reach.todos[todo_id]} for todo_id in todos_in(task)),
         *(reach.origin(number) for number in research if number),
     )
 
@@ -142,7 +167,10 @@ def _empty(part: Any) -> Any:
 
 def leave_out(task: dict[str, Any], reach: Reach) -> dict[str, Any]:
     """Take out of a loaded task what the person asking may not read. Adds left_out and sources."""
-    dropped: dict[str, set[int]] = {"meeting": set(), "document": set(), "research": set()}
+    record = with_todos(record_of(task.pop("built_from", None)), todos_in(task))
+    if not reach.allows("todo", task["todo_id"]):
+        task["title"] = task["todo_task"] = HIDDEN_TASK_TITLE
+    dropped: dict[str, set] = {"meeting": set(), "document": set(), "research": set(), "todo": set()}
     for field, kind in PICKS.items():
         closed = {number for number in task[field] if not reach.allows(kind, number)}
         task[field] = [number for number in task[field] if number not in closed]
@@ -154,7 +182,6 @@ def leave_out(task: dict[str, Any], reach: Reach) -> dict[str, Any]:
         if "grounding_research_id" in task:
             task["grounding_research_id"] = None
     left_out: dict[str, Any] = {kind: len(numbers) for kind, numbers in dropped.items() if numbers}
-    record = record_of(task.pop("built_from", None))
     if reach.covers(record):
         task["sources"] = union(_sources(task, reach), record)
     else:
@@ -213,7 +240,7 @@ async def add_to_chat(pool, task_id: int, lines: list[dict[str, Any]]) -> None:
         )
 
 
-def picks_to_save(field: str, shown: dict[str, Any], saved: dict[str, Any], sent: list[int] | None) -> list[int]:
+def picks_to_save(field: str, shown: dict[str, Any], saved: dict[str, Any], sent: list | None) -> list:
     """The picks in the message, and the saved ones this person was not shown and so could not mean to take out."""
     if sent is None:
         return saved[field]

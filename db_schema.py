@@ -26,7 +26,7 @@ async def _fill_in_built_from(conn) -> None:
     runs = [dict(row) for row in await conn.fetch("""
         SELECT gtr.id, gtr.is_stale, gtr.built_from, gtr.selected_meeting_ids, gtr.selected_document_ids,
                gtr.selected_research_ids, gtr.related_research_ids, gtr.grounding_research_id,
-               gts.workspace_id, gts.todo_id
+               gtr.selected_todo_ids, gts.workspace_id, gts.todo_id
         FROM generate_task_runs gtr
         JOIN generate_task_sessions gts ON gts.id = gtr.task_id
     """)]
@@ -42,7 +42,11 @@ async def _fill_in_built_from(conn) -> None:
         for kind, numbers in _json_dict(record).items():
             made_from.setdefault(kind, set()).update(numbers)
 
+    def add_todos(made_from, run) -> None:
+        made_from["todo"].update(str(number) for number in (run["todo_id"], *_json_list(run["selected_todo_ids"])) if number)
+
     def add_run(made_from, run, seen) -> None:
+        add_todos(made_from, run)
         if run["built_from"] is not None:
             add(made_from, run["built_from"])
             return
@@ -78,7 +82,7 @@ async def _fill_in_built_from(conn) -> None:
                     add_run(made_from, run, seen)
 
     def nothing() -> dict[str, set[int]]:
-        return {"meeting": set(), "document": set(), "research": set()}
+        return {"meeting": set(), "document": set(), "research": set(), "todo": set()}
 
     def saved(made_from: dict[str, set[int]]) -> str:
         return json.dumps({kind: sorted(numbers) for kind, numbers in made_from.items() if numbers})
@@ -100,6 +104,7 @@ async def _fill_in_built_from(conn) -> None:
             made_from = nothing()
             for run in task_runs:
                 add(made_from, run["built_from"])
+                add_todos(made_from, run)
             await conn.execute(
                 "UPDATE research_sessions SET built_from = $1::jsonb WHERE id = $2", saved(made_from), item["id"])
 
