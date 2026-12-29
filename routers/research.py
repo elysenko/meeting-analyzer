@@ -179,6 +179,19 @@ async def refine_research_question(request: Request, workspace_id: int, body: Re
     return result
 
 
+def _one_entry_per_research(passages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    texts: dict[int, list[str]] = {}
+    titles: dict[int, str] = {}
+    for passage in passages:
+        number = passage["research_id"]
+        titles[number] = passage["research_title"]
+        texts.setdefault(number, []).append(passage.get("content") or passage.get("snippet") or "")
+    return [
+        {"id": number, "title": titles[number], "summary": "\n\n".join(parts)[:1500]}
+        for number, parts in texts.items()
+    ]
+
+
 @router.post("/workspaces/{workspace_id}/research")
 async def create_research_session(request: Request, workspace_id: int, body: ResearchRequest):
     await _ensure_user_workspace(request, workspace_id)
@@ -247,7 +260,7 @@ async def create_research_session(request: Request, workspace_id: int, body: Res
             if research_ids:
                 try:
                     res_ev = await _chat_svc.retrieve_research_evidence(pool, workspace_id, research_ids, topic)
-                    prior_research = res_ev
+                    prior_research = _one_entry_per_research(res_ev)
                 except Exception as exc:
                     logger.warning("Research prior-research retrieval failed: %s", exc)
 
