@@ -14,14 +14,14 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from access import person_asking, readable
+from access import person_asking
 from config import (
     APP_PATH_PREFIX,
     CHAT_SESSION_TITLE_LIMIT,
     DEFAULT_CHAT_SESSION_TITLE,
     KEYCLOAK_CALLBACK_URL,
 )
-from services.saved_tasks import Reach, reach_of, record_of, union
+from services.saved_tasks import Reach, allowed_research, reach_of, record_of, union
 from services.text_svc import _render_markdown_html, _render_plaintext_html, _json_list, _esc_xml
 
 logger = logging.getLogger("meeting-analyzer")
@@ -143,11 +143,15 @@ def chat_session_title_is_default(title: str | None) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def why_hidden(record: dict[str, list[int]] | None) -> str:
+    return HIDDEN_OLDER_ANSWER if record is None else HIDDEN_ANSWER
+
+
 def _hidden_text(role: str | None, record: dict[str, list[int]] | None, reach: Reach) -> str | None:
     """What the person asking sees in place of this line, or None when it is shown."""
     if role != "assistant" or reach.covers(record):
         return None
-    return HIDDEN_OLDER_ANSWER if record is None else HIDDEN_ANSWER
+    return why_hidden(record)
 
 
 async def _sessions_with_preview(pool, rows) -> list[dict[str, Any]]:
@@ -600,7 +604,7 @@ async def retrieve_research_evidence(
     from services.embeddings import embed_texts  # noqa: PLC0415
     from services.documents_svc import _document_query_text  # noqa: PLC0415
 
-    rid_list = list(await readable(pool, "research", research_ids))
+    rid_list = list(await allowed_research(pool, research_ids))
     if not rid_list:
         return []
     async with pool.acquire() as conn:

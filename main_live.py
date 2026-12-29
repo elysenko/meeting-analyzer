@@ -27,7 +27,7 @@ from config import (  # noqa: E402 — config loads .env before any os.getenv ca
     DOCUMENT_CHUNK_OVERLAP_CHARS, DOCUMENT_QUERY_TERM_LIMIT, DOCUMENT_RETRIEVAL_LIMIT,
     LEGACY_CHAT_SESSION_TITLE,
     GENERATE_TEMPLATE_CATALOG, TODO_STATUS_OPTIONS, TODO_STATUS_ALIASES,
-    TODO_STATUS_LABELS, RESEARCH_MATCH_STOPWORDS, HEX_COLOR_RE,
+    TODO_STATUS_LABELS, HEX_COLOR_RE,
     MARKDOWN_ALLOWED_TAGS, MARKDOWN_ALLOWED_ATTRIBUTES,
 )
 from contextlib import asynccontextmanager
@@ -254,8 +254,8 @@ async def lifespan(app):
         await app.state.db_pool.close()
 
 
-from access import administrator_only, check_items, check_sent, readable  # noqa: E402
-from services import chat_svc, saved_tasks  # noqa: E402
+from access import administrator_only, check_items, check_sent, person_asking, readable  # noqa: E402
+from services import chat_svc, research_svc, saved_tasks  # noqa: E402
 
 app = FastAPI(title="Meeting Analyzer", lifespan=lifespan, dependencies=[Depends(check_items)])
 
@@ -1400,19 +1400,6 @@ def _excerpt_text(text: Any, limit: int = 1200) -> str:
     return value[:limit]
 
 
-def _tokenize_match_terms(*texts: str) -> set[str]:
-    tokens: set[str] = set()
-    for text in texts:
-        for token in re.findall(r"[a-z0-9]{4,}", (text or "").lower()):
-            if token not in RESEARCH_MATCH_STOPWORDS:
-                tokens.add(token)
-    return tokens
-
-
-def _score_term_overlap(left: str, right: str) -> int:
-    return len(_tokenize_match_terms(left) & _tokenize_match_terms(right))
-
-
 def _get_template_config(template_key: str | None) -> dict[str, Any]:
     key = (template_key or "requirements").strip().lower()
     if key not in GENERATE_TEMPLATE_CATALOG:
@@ -1899,7 +1886,8 @@ async def library_list(request: Request):
         )
         # Owned research
         own_research = await conn.fetch(
-            """SELECT rs.id, rs.title, rs.topic, rs.mode, rs.status, rs.summary, rs.workspace_id, rs.created_at
+            """SELECT rs.id, rs.title, rs.topic, rs.mode, rs.status, rs.summary, rs.workspace_id, rs.created_at,
+                      rs.linked_todo_id
                FROM research_sessions rs
                JOIN workspaces w ON rs.workspace_id = w.id
                WHERE w.user_id = $1 AND rs.status = 'completed'
@@ -1909,7 +1897,7 @@ async def library_list(request: Request):
         # Shared research
         shared_research = await conn.fetch(
             """SELECT rs.id, rs.title, rs.topic, rs.mode, rs.status, rs.summary, rs.workspace_id, rs.created_at,
-                      cs.owner_user_id, u.name as shared_by_name
+                      rs.linked_todo_id, cs.owner_user_id, u.name as shared_by_name
                FROM content_shares cs
                JOIN research_sessions rs ON cs.content_id = rs.id AND cs.content_type = 'research'
                LEFT JOIN users u ON u.id = cs.owner_user_id
@@ -1928,10 +1916,12 @@ async def library_list(request: Request):
             result.append(d)
         return result
 
+    research = {"owned": serialize_rows(own_research), "shared": serialize_rows(shared_research)}
+    await research_svc.hide_closed_research(app.state.db_pool, [*research["owned"], *research["shared"]])
     return {
         "documents": {"owned": serialize_rows(own_docs), "shared": serialize_rows(shared_docs)},
         "meetings": {"owned": serialize_rows(own_meetings), "shared": serialize_rows(shared_meetings)},
-        "research": {"owned": serialize_rows(own_research), "shared": serialize_rows(shared_research)},
+        "research": research,
     }
 
 
@@ -2063,17 +2053,29 @@ async def workspace_linked_content(request: Request, workspace_id: int):
                       CASE
                         WHEN wcl.content_type = 'document' THEN (SELECT filename FROM documents WHERE id = wcl.content_id)
                         WHEN wcl.content_type = 'meeting' THEN (SELECT title FROM meetings WHERE id = wcl.content_id)
-                        WHEN wcl.content_type = 'research' THEN (SELECT title FROM research_sessions WHERE id = wcl.content_id)
                       END as title
                FROM workspace_content_links wcl
                WHERE wcl.workspace_id = $1
                ORDER BY wcl.linked_at DESC""",
             workspace_id,
         )
-    return [
+        research = [dict(r) for r in await conn.fetch(
+            "SELECT id, title, topic, linked_todo_id FROM research_sessions WHERE id = ANY($1::int[])",
+            [r["content_id"] for r in links if r["content_type"] == "research"],
+        )]
+    await research_svc.hide_closed_research(app.state.db_pool, research)
+    research = {item["id"]: item for item in research}
+    items = [
         {**dict(r), "linked_at": r["linked_at"].isoformat() if r["linked_at"] else None}
         for r in links
     ]
+    for item in items:
+        if item["content_type"] == "research" and item["content_id"] in research:
+            shown = research[item["content_id"]]
+            item["title"] = shown["title"]
+            if shown.get("hidden"):
+                item["hidden"] = True
+    return items
 
 
 @app.post("/library/documents")
@@ -7150,42 +7152,8 @@ async def _suggest_related_research_sessions(
     *,
     exclude_research_id: int | None = None,
 ) -> list[dict[str, Any]]:
-    async with app.state.db_pool.acquire() as conn:
-        rows = await conn.fetch(
-            """
-            SELECT rs.id, rs.title, rs.topic, rs.mode, rs.research_type, rs.status, rs.summary,
-                   rs.refinement, rs.created_at, rs.updated_at, run_meta.artifact_template
-            FROM research_sessions rs
-            LEFT JOIN LATERAL (
-                SELECT gtr.artifact_template
-                FROM generate_task_runs gtr
-                WHERE gtr.grounding_research_id = rs.id
-                ORDER BY gtr.updated_at DESC, gtr.id DESC
-                LIMIT 1
-            ) run_meta ON TRUE
-            WHERE rs.workspace_id = $1
-              AND rs.status = 'completed'
-              AND ($2::int IS NULL OR rs.id <> $2)
-            ORDER BY rs.updated_at DESC
-            """,
-            workspace_id,
-            exclude_research_id,
-        )
-    allowed = await saved_tasks.allowed_research(app.state.db_pool, [row["id"] for row in rows])
-    ranked = []
-    for row in rows:
-        if row["id"] not in allowed:
-            continue
-        data = _serialize_research_row(row)
-        data["score"] = _score_term_overlap(topic, f'{data.get("title") or ""} {data.get("topic") or ""} {data.get("summary") or ""}')
-        ranked.append(data)
-    ranked.sort(
-        key=lambda item: (
-            -item["score"],
-            -_sortable_timestamp(item.get("updated_at") or item.get("created_at")),
-        )
-    )
-    return ranked
+    return await research_svc.suggest_related_research_sessions(
+        app.state.db_pool, workspace_id, topic, exclude_research_id=exclude_research_id)
 
 
 async def _ensure_task_linked_research_session(
@@ -12460,7 +12428,7 @@ async def _build_generation_context(
     meeting_ids = list(await readable(pool, "meeting", meeting_ids or []))
     include_transcripts = await readable(pool, "meeting", include_transcripts or [])
     include_document_ids = list(await readable(pool, "document", include_document_ids or []))
-    include_research_ids = list(await readable(pool, "research", include_research_ids or []))
+    include_research_ids = list(await saved_tasks.allowed_research(pool, include_research_ids or []))
     include_todo_ids = [str(item).strip() for item in (include_todo_ids or []) if str(item).strip()]
     include_todo_people = [str(item).strip() for item in (include_todo_people or []) if str(item).strip()]
     total_chars = 0
@@ -12670,7 +12638,7 @@ async def _retrieve_research_evidence(
     limit: int = 6,
 ) -> list[dict[str, Any]]:
     """Retrieve relevant research chunks via vector similarity or FTS."""
-    rid_list = list(await readable(app.state.db_pool, "research", research_ids))
+    rid_list = list(await saved_tasks.allowed_research(app.state.db_pool, research_ids))
     if not rid_list:
         return []
     async with app.state.db_pool.acquire() as conn:
@@ -12795,12 +12763,13 @@ async def _build_chat_system_prompt(
 
     research_parts = []
     if include_research_ids:
+        allowed = list(await saved_tasks.allowed_research(app.state.db_pool, include_research_ids))
         async with app.state.db_pool.acquire() as conn:
             research_rows = await conn.fetch(
                 """SELECT id, title, topic, mode, research_type, summary
                    FROM research_sessions
                    WHERE id = ANY($1::int[]) AND status = 'completed'""",
-                include_research_ids,
+                allowed,
             )
         for rr in research_rows:
             research_parts.append(
@@ -12860,6 +12829,14 @@ async def post_live_qa(request: Request, workspace_id: int, body: LiveQARequest)
     if not question:
         raise HTTPException(status_code=400, detail="Question is required")
 
+    # Looked up before the AI is asked, so an answer finished after access was lost is hidden too.
+    reach = await saved_tasks.reach_of(
+        app.state.db_pool, [], [{"meeting": body.meeting_ids, "document": body.document_ids}], body.research_ids)
+    research_ids = [number for number in body.research_ids if reach.allows("research", number)]
+    built_from = reach.record(body.meeting_ids, body.document_ids, research_ids)
+    # Words just spoken near one person belong to nobody else.
+    only_for = person_asking() if body.transcript_context else None
+
     # Create or reuse session
     session_id = body.session_id
     if not session_id:
@@ -12894,7 +12871,7 @@ async def post_live_qa(request: Request, workspace_id: int, body: LiveQARequest)
             except Exception as exc:
                 logger.warning("Meeting evidence retrieval failed: %s", exc)
 
-        if body.research_ids:
+        if research_ids:
             try:
                 async with app.state.db_pool.acquire() as conn:
                     r_rows = await conn.fetch(
@@ -12902,7 +12879,7 @@ async def post_live_qa(request: Request, workspace_id: int, body: LiveQARequest)
                            FROM research_sessions
                            WHERE workspace_id = $1 AND id = ANY($2::int[])""",
                         workspace_id,
-                        [int(r) for r in body.research_ids if r],
+                        research_ids,
                     )
                 for r in r_rows:
                     research_context.append({
@@ -13008,14 +12985,16 @@ async def post_live_qa(request: Request, workspace_id: int, body: LiveQARequest)
             async with app.state.db_pool.acquire() as conn:
                 await conn.execute(
                     """INSERT INTO live_qa_entries
-                       (session_id, question, answer, sources, detected, transcript_context)
-                       VALUES ($1, $2, $3, $4::jsonb, $5, $6)""",
+                       (session_id, question, answer, sources, detected, transcript_context, built_from, only_for)
+                       VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7::jsonb, $8)""",
                     session_id,
                     question,
                     assistant_text,
                     json.dumps(unique_sources),
                     body.auto_lookup,
                     body.transcript_context,
+                    json.dumps(built_from),
+                    only_for,
                 )
         except Exception as exc:
             logger.warning("Failed to persist Q&A entry: %s", exc)
@@ -13045,14 +13024,17 @@ async def get_live_qa_entries(request: Request, workspace_id: int, session_id: i
         if not session:
             raise HTTPException(status_code=404, detail="Session not found")
         rows = await conn.fetch(
-            """SELECT id, question, answer, sources, detected, created_at
+            """SELECT id, question, answer, sources, detected, created_at, built_from, only_for
                FROM live_qa_entries
                WHERE session_id = $1
                ORDER BY created_at ASC""",
             session_id,
         )
-    return [
-        {
+    records = [saved_tasks.record_of(row["built_from"]) for row in rows]
+    reach = await saved_tasks.reach_of(app.state.db_pool, [], records)
+    entries = []
+    for row, record in zip(rows, records):
+        entry = {
             "id": row["id"],
             "question": row["question"],
             "answer": row["answer"],
@@ -13060,8 +13042,10 @@ async def get_live_qa_entries(request: Request, workspace_id: int, session_id: i
             "detected": row["detected"],
             "created_at": row["created_at"].isoformat() if row["created_at"] else None,
         }
-        for row in rows
-    ]
+        if not reach.covers(record) or row["only_for"] not in (None, person_asking()):
+            entry.update(answer=chat_svc.why_hidden(record), sources=[])
+        entries.append(entry)
+    return entries
 
 
 # ---- Analyze text endpoint (for live transcriptions) ----
