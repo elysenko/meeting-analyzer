@@ -370,7 +370,8 @@ async def list_chat_session_messages(pool, workspace_id: int, session_id: int) -
     return shown
 
 
-def _typed_by(line: dict[str, Any], person: str | None) -> bool:
+def _belongs_to(line: dict[str, Any], person: str | None) -> bool:
+    """Whether this person typed the line, or it is the reply to them. A reply can repeat what was typed."""
     return person is not None and line.get("asked_by") == person
 
 
@@ -398,9 +399,8 @@ async def chat_history_for_ai(
     for line in await _saved_lines(pool, workspace_id, session_id):
         if line["role"] not in ("user", "assistant") or not line["content"].strip():
             continue
-        answer = line["role"] == "assistant"
-        keep = not line["hidden"] if answer else _typed_by(line, person)
-        if keep and answer:
+        keep = _belongs_to(line, person) and not line["hidden"]
+        if keep and line["role"] == "assistant":
             records.append(line["built_from"])
         lines.append((keep, {"role": line["role"], "content": line["content"]}))
     return _without_left_out(lines), union(*records)
@@ -412,10 +412,10 @@ def task_chat_for_ai(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
     services/saved_tasks.py already took out the answers this person may not read.
     """
     person = person_asking()
-    return _without_left_out([
-        (line["role"] == "assistant" or _typed_by(line, person), line)
-        for line in lines if isinstance(line, dict) and line.get("role") in ("user", "assistant")
-    ])
+    return [
+        line for line in lines
+        if isinstance(line, dict) and line.get("role") in ("user", "assistant") and _belongs_to(line, person)
+    ]
 
 
 def _text_of(content: Any) -> str:
@@ -428,15 +428,20 @@ def _text_of(content: Any) -> str:
 async def _page_lines_for_ai(
     pool, workspace_id: int, session_id: int, messages: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], dict[str, list[int]]]:
-    """The same as chat_history_for_ai, for lines the page sent: a page left open still holds what is hidden by now."""
+    """The same as chat_history_for_ai, for lines the page sent.
+
+    A page left open still holds what is hidden by now, and lines its chat no longer has: nobody knows who typed those.
+    """
     person = person_asking()
     answers: dict[str, dict[str, list[int]]] = {}
-    typed: dict[str, bool] = {}
+    typed: set[str] = set()
     for line in await _saved_lines(pool, workspace_id, session_id):
+        if not _belongs_to(line, person) or line["hidden"]:
+            continue
         text = line["content"].strip()
         if line["role"] == "user":
-            typed[text] = typed.get(text, False) or _typed_by(line, person)
-        elif line["role"] == "assistant" and not line["hidden"]:
+            typed.add(text)
+        elif line["role"] == "assistant":
             answers.setdefault(text, line["built_from"])
     asked_now = max((at for at, line in enumerate(messages) if line["role"] == "user"), default=None)
     lines, records = [], []
@@ -450,7 +455,7 @@ async def _page_lines_for_ai(
                 records.append(answers[text])
             line = {"role": "assistant", "content": text}
         elif line["role"] == "user" and at != asked_now:
-            keep = typed.get(text, True)
+            keep = text in typed
         lines.append((keep, line))
     return _without_left_out(lines), union(*records)
 
@@ -559,7 +564,7 @@ async def append_chat_session_message(
                 content,
                 json.dumps(attachment_ids or []),
                 json.dumps(built_from) if role == "assistant" and built_from is not None else None,
-                person_asking() if role == "user" else None,
+                person_asking(),
             )
             next_title = None
             if role == "user" and chat_session_title_is_default(session_row["title"]):
