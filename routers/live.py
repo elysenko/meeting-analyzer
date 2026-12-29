@@ -1,7 +1,6 @@
 """
 Live / real-time routes.
 
-POST /workspaces/{id}/live-qa, GET /workspaces/{id}/live-qa/{session_id}/entries
 POST /analyze-text
 WebSocket /ws/tts-stream, WebSocket /ws/transcribe
 POST /livekit/token, GET /livekit/rooms
@@ -26,235 +25,18 @@ from config import (
 )
 from core.required_settings import require_settings
 from llm import _stream_llm_runner
-from models import AnalyzeTextRequest, LiveQARequest
+from models import AnalyzeTextRequest
 from services import chat_svc as _chat_svc
-from services.documents_svc import retrieve_document_evidence as _retrieve_document_evidence
-from services.documents_svc import retrieve_meeting_evidence as _retrieve_meeting_evidence
 from services.llm_prefs import _resolve_task_llm
 from services.llm_prefs_svc import _get_workspace_llm_preferences
 from services.meetings_svc import analyze_with_llm as _meetings_analyze_with_llm
 from services.meetings_svc import save_meeting as _meetings_save_meeting
 from services.saved_tasks import union
-from services.text_svc import _excerpt_text, SentenceBuffer
+from services.text_svc import SentenceBuffer
 from services.utils import _json_line
-from services.workspace_svc import _ensure_user_workspace
 
 router = APIRouter()
 logger = logging.getLogger("meeting-analyzer")
-
-LIVE_QA_SYSTEM_PROMPT = (
-    "Answer the question using the provided context. "
-    "Cite which document or meeting the information comes from. "
-    "If the context does not contain the answer, say so."
-)
-
-LIVE_QA_LOW_CONFIDENCE_PROMPT = (
-    "The retrieved context does not strongly match the question. "
-    "Indicate that you don't have enough information from the selected documents to fully answer, "
-    "but share what limited context was found if any seems relevant. "
-    "Be honest about the uncertainty."
-)
-
-
-# ---------------------------------------------------------------------------
-# Live Q&A
-# ---------------------------------------------------------------------------
-
-@router.post("/workspaces/{workspace_id}/live-qa")
-async def post_live_qa(request: Request, workspace_id: int, body: LiveQARequest):
-    await _ensure_user_workspace(request, workspace_id)
-    question = (body.question or "").strip()
-    if not question:
-        raise HTTPException(status_code=400, detail="Question is required")
-
-    session_id = body.session_id
-    if not session_id:
-        async with request.app.state.db_pool.acquire() as conn:
-            row = await conn.fetchrow(
-                """INSERT INTO live_qa_sessions
-                   (workspace_id, context_meeting_ids, context_document_ids, context_research_ids)
-                   VALUES ($1, $2::jsonb, $3::jsonb, $4::jsonb)
-                   RETURNING id""",
-                workspace_id,
-                json.dumps(body.meeting_ids),
-                json.dumps(body.document_ids),
-                json.dumps(body.research_ids),
-            )
-            session_id = row["id"]
-
-    pool = request.app.state.db_pool
-
-    async def stream():
-        from typing import Any
-        doc_evidence: list[dict[str, Any]] = []
-        meeting_evidence: list[dict[str, Any]] = []
-        research_context: list[dict[str, Any]] = []
-
-        if body.document_ids:
-            try:
-                doc_evidence = await _retrieve_document_evidence(pool, workspace_id, body.document_ids, question)
-            except Exception as exc:
-                logger.warning("Document evidence retrieval failed: %s", exc)
-
-        if body.meeting_ids:
-            try:
-                meeting_evidence = await _retrieve_meeting_evidence(pool, workspace_id, body.meeting_ids, question)
-            except Exception as exc:
-                logger.warning("Meeting evidence retrieval failed: %s", exc)
-
-        if body.research_ids:
-            try:
-                async with pool.acquire() as conn:
-                    r_rows = await conn.fetch(
-                        """SELECT id, title, topic, summary, content
-                           FROM research_sessions
-                           WHERE workspace_id = $1 AND id = ANY($2::int[])""",
-                        workspace_id,
-                        [int(r) for r in body.research_ids if r],
-                    )
-                for r in r_rows:
-                    research_context.append({
-                        "research_id": int(r["id"]),
-                        "title": r["title"] or r["topic"],
-                        "summary": _excerpt_text(r["summary"] or r["content"], 500),
-                    })
-            except Exception as exc:
-                logger.warning("Research retrieval failed: %s", exc)
-
-        all_scores = [ev.get("score", 0.0) for ev in doc_evidence] + [ev.get("score", 0.0) for ev in meeting_evidence]
-        max_score = max(all_scores) if all_scores else 0.0
-
-        if max_score >= 0.7:
-            confidence_tier = "high"
-        elif max_score >= 0.5:
-            confidence_tier = "medium"
-        else:
-            confidence_tier = "low"
-
-        low_confidence = max_score < body.confidence_threshold and len(all_scores) > 0
-
-        context_parts: list[str] = []
-
-        doc_chars = 0
-        for ev in doc_evidence:
-            chunk_text = ev.get("content") or ev.get("snippet", "")
-            if doc_chars > 0 and doc_chars + len(chunk_text) > 4000:
-                break
-            context_parts.append(f'[Document: {ev.get("filename", "unknown")}]\n{chunk_text}')
-            doc_chars += len(chunk_text)
-
-        mtg_chars = 0
-        for ev in meeting_evidence:
-            chunk_text = ev.get("content") or ev.get("snippet", "")
-            if mtg_chars > 0 and mtg_chars + len(chunk_text) > 4000:
-                break
-            context_parts.append(f'[Meeting: {ev.get("meeting_title", "unknown")}]\n{chunk_text}')
-            mtg_chars += len(chunk_text)
-
-        for r in research_context[:3]:
-            context_parts.append(f'[Research: {r["title"]}]\n{r["summary"]}')
-
-        if body.transcript_context:
-            context_parts.append(f'[Recent Transcript]\n{body.transcript_context[:500]}')
-
-        context_block = "\n\n".join(context_parts)
-        user_message = f"Context:\n{context_block}\n\nQuestion: {question}" if context_block else question
-
-        system_prompt = LIVE_QA_LOW_CONFIDENCE_PROMPT if low_confidence else LIVE_QA_SYSTEM_PROMPT
-
-        sources: list[dict[str, Any]] = []
-        for ev in doc_evidence:
-            sources.append({"type": "document", "id": ev.get("document_id"), "name": ev.get("filename")})
-        for ev in meeting_evidence:
-            sources.append({"type": "meeting", "id": ev.get("meeting_id"), "name": ev.get("meeting_title")})
-        for r in research_context:
-            sources.append({"type": "research", "id": r.get("research_id"), "name": r.get("title")})
-        seen_sources: set[tuple] = set()
-        unique_sources: list[dict[str, Any]] = []
-        for s in sources:
-            key = (s["type"], s["id"])
-            if key not in seen_sources:
-                seen_sources.add(key)
-                unique_sources.append(s)
-
-        yield json.dumps({"type": "session", "session_id": session_id}) + "\n"
-
-        assistant_text = ""
-        try:
-            async for event in _stream_llm_runner(
-                [{"role": "user", "content": user_message}],
-                system=system_prompt,
-                use_case="voice",
-                max_tokens=2048,
-            ):
-                event_type = event.get("type")
-                if event_type == "text_delta":
-                    token = event.get("content", "")
-                    assistant_text += token
-                    yield json.dumps({"type": "text_delta", "content": token}) + "\n"
-                elif event_type == "error":
-                    raise RuntimeError(event.get("content") or "Unknown LLM error")
-        except Exception as exc:
-            yield json.dumps({"type": "error", "content": str(exc)}) + "\n"
-            return
-
-        try:
-            async with pool.acquire() as conn:
-                await conn.execute(
-                    """INSERT INTO live_qa_entries
-                       (session_id, question, answer, sources, detected, transcript_context)
-                       VALUES ($1, $2, $3, $4::jsonb, $5, $6)""",
-                    session_id,
-                    question,
-                    assistant_text,
-                    json.dumps(unique_sources),
-                    body.auto_lookup,
-                    body.transcript_context,
-                )
-        except Exception as exc:
-            logger.warning("Failed to persist Q&A entry: %s", exc)
-
-        yield json.dumps({
-            "type": "done",
-            "sources": unique_sources,
-            "confidence": confidence_tier,
-            "max_score": round(max_score, 3),
-            "low_confidence": low_confidence,
-            "auto_lookup": body.auto_lookup
-        }) + "\n"
-
-    return StreamingResponse(stream(), media_type="application/x-ndjson")
-
-
-@router.get("/workspaces/{workspace_id}/live-qa/{session_id}/entries")
-async def get_live_qa_entries(request: Request, workspace_id: int, session_id: int):
-    await _ensure_user_workspace(request, workspace_id)
-    async with request.app.state.db_pool.acquire() as conn:
-        session = await conn.fetchrow(
-            "SELECT id FROM live_qa_sessions WHERE id = $1 AND workspace_id = $2",
-            session_id,
-            workspace_id,
-        )
-        if not session:
-            raise HTTPException(status_code=404, detail="Session not found")
-        rows = await conn.fetch(
-            """SELECT id, question, answer, sources, detected, created_at
-               FROM live_qa_entries
-               WHERE session_id = $1
-               ORDER BY created_at ASC""",
-            session_id,
-        )
-    return [
-        {
-            "id": row["id"],
-            "question": row["question"],
-            "answer": row["answer"],
-            "sources": json.loads(row["sources"]) if isinstance(row["sources"], str) else row["sources"],
-            "detected": row["detected"],
-            "created_at": row["created_at"].isoformat() if row["created_at"] else None,
-        }
-        for row in rows
-    ]
 
 
 # ---------------------------------------------------------------------------
