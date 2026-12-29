@@ -6,7 +6,9 @@ Uses the app, the database and the stand-in AI service of saved_tasks_use_only_w
 3. A saved chat, live question or research was made from something Bob may not read (any more): he does not see the
    answer, nor an answer built on it, and what he asks next does not send it on. Whoever may still read it keeps it.
 4. Nobody can tell what an answer from before was made from: it is hidden from everybody, and nothing is deleted.
+   Older research that was provably made from the web alone stays.
 5. What people typed stays on the page, but goes to the AI only with what the same person asks next.
+6. Research and live answers follow 3 and 4. A live answer that also used words just spoken is for the person who asked.
 
 Run as a file: python3 acceptance/other_ai_features_use_only_what_you_may_read.py [part names]. It ends with 0 when
 every line is right.
@@ -134,6 +136,8 @@ async def named_by_number(app):
             status, text, sent = await use(app, "bob", feature, place, chat, {kind: private[kind]})
             say(f"{feature}, Ann's {kind}: {status}, sent {len(sent)}, private: {told(private, text + sent) or 'none'}",
                 not told(private, text + sent) and not sent)
+            if feature == kind == "research":
+                continue  # earlier_research_is_used asks this
             _, text, sent = await use(app, "bob", feature, place, chat, {kind: own[kind]})
             say(f"{feature}, Bob's own {kind} is sent", own[kind][1] in sent)
 
@@ -203,7 +207,8 @@ class Saved:
                                    self.private[kind][0])
 
 
-CASES = ("picked by Ann", "share taken back", "removed from the workspace", "moved away")
+MOVED = "moved away"
+CASES = ("picked by Ann", "share taken back", "removed from the workspace", MOVED)
 
 
 async def said_so_far(app, person, place, chat):
@@ -254,9 +259,9 @@ async def picked_item_deleted(app):
             bool(sent) and not told(saved.private, sent))
 
 
-async def has_column(app, name):
-    return await app.sql("SELECT 1 FROM information_schema.columns WHERE table_name = 'workspace_chat_messages'"
-                         " AND column_name = $1", name)
+async def has_column(app, name, table="workspace_chat_messages"):
+    return await app.sql("SELECT 1 FROM information_schema.columns WHERE table_name = $2 AND column_name = $1",
+                         name, table)
 
 
 async def typed_questions(app):
@@ -330,9 +335,10 @@ async def chats_from_before(app):
     await hidden(", after another start")
     if not await has_column(app, "built_from"):
         return say("chat from before: the app keeps what an answer was made from", False)
-    await app.sql("UPDATE workspace_chat_messages SET built_from = '{}' WHERE role = 'assistant' AND built_from IS NULL")
-    text = json.dumps(await said_so_far(app, "ann", *chats["ann alone"]))
-    say("chat from before: one line of SQL brings the answers back", bool(told(shared.private, text)))
+    held = await app.sql("SELECT string_agg(content, ' ') FROM workspace_chat_messages"
+                         " WHERE role = 'assistant' AND built_from IS NULL")
+    say("chat from before: the answers are still in the database, with nothing said about where they came from",
+        bool(told(shared.private, held or "")))
 
 
 async def saved_chats(app):
@@ -382,36 +388,323 @@ async def saved_chats(app):
             say(f"{label}: Bob still sees what was typed", TYPED in text)
 
 
+HIDDEN = "something you can't open"
+UNKNOWN = "can't tell what it was based on"
+EVERY_WAY_TO_USE_RESEARCH = ("chat", "voice", "older generate", "document from a chat", "live questions", "research")
+
+
+async def newest_research(app, place):
+    return await app.sql("SELECT max(id) FROM research_sessions WHERE workspace_id = $1 AND topic = $2", place, ASK)
+
+
+async def look_at_research(app, person, place, number):
+    """Every page that shows research: name -> what it says."""
+    paths = {"list": f"/workspaces/{place}/research", "single": f"/workspaces/{place}/research/{number}",
+             "library": "/library", "linked": f"/workspaces/{place}/linked-content"}
+    pages = {name: (await app.ask(person, "GET", path))[1] for name, path in paths.items()}
+    pages["library"] = json.dumps(json.loads(pages["library"])["research"])
+    return pages
+
+
+async def research_is_closed(app, person, place, number, private, label, why):
+    """The person is told why it is hidden, and no page and no AI feature gives it away."""
+    pages = await look_at_research(app, person, place, number)
+    for name, text in pages.items():
+        say(f"{label}, {name}, {person}: {told(private, text) or 'none'}", not told(private, text))
+    for name in ("list", "single"):
+        say(f"{label}, {name}, {person} sees the typed topic, and why it is hidden",
+            ASK in pages[name] and why in json.dumps(json.loads(pages[name]), ensure_ascii=False))
+    for feature in EVERY_WAY_TO_USE_RESEARCH:
+        chat = await app.chat(person, place)
+        _, text, sent = await use(app, person, feature, place, chat, {"research": (number, "")})
+        say(f"{label}, used by {person} in {feature}: {told(private, text + sent) or 'none'}",
+            not told(private, text + sent))
+    _, text, sent = await use(app, person, "research questions", place, None, {})
+    say(f"{label}, suggested to {person} by itself: {told(private, text + sent) or 'none'}",
+        bool(sent) and not told(private, text + sent))
+
+
+async def in_every_table(app, place, number, private):
+    """The search index and the link list repeat what research says; here they are filled without the search model."""
+    words = " ".join(word for _, word in private.values())
+    for _ in range(100):  # the app fills the index by itself, a moment later
+        if await app.sql("SELECT 1 FROM research_chunks WHERE research_id = $1", number):
+            break
+        await asyncio.sleep(0.02)
+    await app.sql("DELETE FROM research_chunks WHERE research_id = $1", number)
+    await app.sql("INSERT INTO research_chunks (workspace_id, research_id, chunk_index, content, search_vector)"
+                  " VALUES ($1, $2, 0, $3, to_tsvector('english', $3))", place, number, f"{ASK} {words}")
+    await app.sql("INSERT INTO workspace_content_links (workspace_id, content_type, content_id, linked_by)"
+                  " VALUES ($1, 'research', $2, 'ann') ON CONFLICT DO NOTHING", place, number)
+
+
+async def research_in_a_chat(app):
+    """Research on Ann's private meeting, started from a shared chat: the chat keeps a copy of the whole report."""
+    saved = await Saved().make(app, MOVED)
+    place, private = saved.place, {"meeting": saved.private["meeting"]}
+    chat = await app.chat("ann", place)
+    await app.ask("ann", "POST", f"/workspaces/{place}/research", {
+        "topic": ASK, "meeting_ids": [private["meeting"][0]], "chat_session_id": chat})
+    page = await said_so_far(app, "bob", place, chat)
+    say("research in a chat: the report is in the chat", bool(told(private, page[-1]["content"])))
+    await saved.lose()
+    text = json.dumps(await said_so_far(app, "bob", place, chat))
+    say(f"research in a chat, Bob: {told(private, text) or 'none'}", not told(private, text))
+    say("research in a chat, Bob sees the topic, and why the report is hidden", TYPED in text and HIDDEN in text)
+    _, _, sent = await as_the_page(app, "bob", place, chat, {}, page)
+    say(f"research in a chat, sent along for Bob: {told(private, sent) or 'none'}", bool(sent) and not told(private, sent))
+    text = json.dumps(await said_so_far(app, "ann", place, chat))
+    say("research in a chat: still there for Ann", bool(told(private, text)))
+
+
+async def saved_research(app, case):
+    saved = await Saved().make(app, case)
+    place, private = saved.place, saved.private
+    await use(app, saved.asker, "research", place, None, private)
+    number = await newest_research(app, place)
+    await in_every_table(app, place, number, private)
+    quoted = str(await app.sql("SELECT source_document_refs FROM research_sessions WHERE id = $1", number))
+    say(f"{case}, research: the saved source list quotes the sources",
+        len(told(private, quoted)) == 2)  # the meeting and the document; so the pages below are tested for it
+    await saved.lose()
+    await research_is_closed(app, "bob", place, number, private, f"{case}, research", HIDDEN)
+    pages = await look_at_research(app, "ann", place, number)
+    say(f"{case}, research: still there for Ann", bool(told(private, pages["list"]) and told(private, pages["single"])))
+    say(f"{case}, research: the page is not told what it was made from", "built_from" not in str(pages))
+    _, _, sent = await use(app, "ann", "live questions", place, None, {"research": (number, "")})
+    say(f"{case}, research: Ann can still use it", bool(told(private, sent)))
+
+
 async def saved_live_and_research(app):
-    for case in CASES:
-        for feature in ("live questions", "research"):
-            saved = await Saved().make(app, case)
-            place, private = saved.place, saved.private
-            _, text, sent = await use(app, saved.asker, feature, place, None, private)
-            label = f"{case}, {feature}"
-            if not told(private, text):
-                say(f"{label}: holds nothing private", not told(private, sent))
-                continue
+    """Both find things only in the workspace itself, so what they used is lost by moving or deleting it."""
+    for case in (MOVED, "deleted"):
+        saved = await Saved().make(app, MOVED)
+        place, private = saved.place, saved.private
+        await use(app, saved.asker, "live questions", place, None, private)
+        if case == "deleted":
+            await app.sql("DELETE FROM documents WHERE id = $1", private["document"][0])
+        else:
             await saved.lose()
-            if feature == "research":
-                number = await app.sql("SELECT max(id) FROM research_sessions WHERE workspace_id = $1 AND topic = $2",
-                                       place, ASK)
-                paths = [f"/workspaces/{place}/research", f"/workspaces/{place}/research/{number}"]
-            else:
-                number = await app.sql("SELECT max(id) FROM live_qa_sessions WHERE workspace_id = $1", place)
-                paths = [f"/workspaces/{place}/live-qa/{number}/entries"]
-            for path in paths:
-                status, text, _ = await app.ask("bob", "GET", path)
-                say(f"{label}, {path.rsplit('/', 1)[1]}: {told(private, text) or 'none'}", not told(private, text))
-            if feature == "research":
-                for again in ("chat", "older generate", "research"):
-                    chat = await app.chat("bob", place)
-                    _, text, sent = await use(app, "bob", again, place, chat, {"research": (number, "")})
-                    say(f"{label}, used in {again}: {told(private, text + sent) or 'none'}",
-                        not told(private, text + sent))
-                _, text, sent = await use(app, "bob", "research questions", place, None, {})
-                say(f"{label}, suggested by itself: {told(private, text + sent) or 'none'}",
-                    not told(private, text + sent))
+        number = await app.sql("SELECT max(id) FROM live_qa_sessions WHERE workspace_id = $1", place)
+        path = f"/workspaces/{place}/live-qa/{number}/entries"
+        _, text, _ = await app.ask("bob", "GET", path)
+        say(f"{case}, live questions: {told(private, text) or 'none'}", not told(private, text))
+        say(f"{case}, live questions: Bob sees the question, and why the answer is hidden",
+            ASK in text and HIDDEN in json.loads(text)[0]["answer"] and json.loads(text)[0]["sources"] == [])
+        _, text, _ = await app.ask("ann", "GET", path)
+        say(f"{case}, live questions: {'still there' if case == MOVED else 'hidden'} for Ann",
+            bool(told(private, text)) == (case == MOVED))
+        say(f"{case}, live questions: the page is not told what it was made from", "built_from" not in text)
+
+    await saved_research(app, MOVED)
+    saved = await Saved().make(app, CASES[0])
+    await use(app, "ann", "research", saved.place, None, saved.open)
+    number = await newest_research(app, saved.place)
+    for person in ("ann", "bob"):
+        pages = await look_at_research(app, person, saved.place, number)
+        say(f"open research, {person} sees it", bool(told(saved.open, pages["list"]) and told(saved.open, pages["single"])))
+
+    saved = await Saved().make(app, MOVED)
+    private = {"document": saved.private["document"]}
+    await use(app, "ann", "research", saved.place, None, private)
+    number = await newest_research(app, saved.place)
+    await app.sql("DELETE FROM documents WHERE id = $1", saved.private["document"][0])
+    pages = await look_at_research(app, "ann", saved.place, number)
+    say(f"research from a deleted document, ann: {told(private, str(pages)) or 'none'}", not told(private, str(pages)))
+    status, _, _ = await app.ask("bob", "DELETE", f"/workspaces/{saved.place}/research/{number}")
+    say(f"hidden research can still be deleted: {status}", status == 200)
+
+
+async def shared_outside(app):
+    """Cid is in none of Ann's workspaces. A report shared with him says something only while its sources are his too."""
+    saved = await Saved().make(app, MOVED)
+    place, private = saved.place, {kind: saved.private[kind] for kind in ("meeting", "document")}
+    await use(app, "ann", "research", place, None, private)
+    number = await newest_research(app, place)
+    await in_every_table(app, place, number, private)
+    own = await app.workspace("cid")
+    await app.sql("INSERT INTO workspace_content_links (workspace_id, content_type, content_id, linked_by)"
+                  " VALUES ($1, 'research', $2, 'cid')", own, number)
+
+    async def share(kind, item):
+        await app.sql("INSERT INTO content_shares (content_type, content_id, owner_user_id, shared_with_user_id)"
+                      " VALUES ($1, $2, 'ann', 'cid')", kind, item)
+
+    async def closed(when):
+        text = (await look_at_research(app, "cid", own, number))
+        say(f"shared outside, {when}, on the pages: {told(private, str(text)) or 'none'}", not told(private, str(text)))
+        shown = json.dumps(json.loads(text["library"])["shared"], ensure_ascii=False)
+        say(f"shared outside, {when}: Cid sees the typed topic, and why it is hidden", ASK in shown and HIDDEN in shown)
+        for feature in EVERY_WAY_TO_USE_RESEARCH:
+            chat = await app.chat("cid", own)
+            _, answer, sent = await use(app, "cid", feature, own, chat, {"research": (number, "")})
+            say(f"shared outside, {when}, used in {feature}: {told(private, answer + sent) or 'none'}",
+                not told(private, answer + sent))
+
+    await share("research", number)
+    await closed("only the report")
+    for kind, (item, _) in private.items():
+        await share(kind, item)
+    text = (await look_at_research(app, "cid", own, number))["library"]
+    say("shared outside with its sources: Cid sees it", bool(told(private, text)))
+    _, _, sent = await use(app, "cid", "chat", own, await app.chat("cid", own), {"research": (number, "")})
+    say("shared outside with its sources: Cid can use it", bool(told(private, sent)))
+    await app.sql("DELETE FROM content_shares WHERE content_type = 'document' AND shared_with_user_id = 'cid'")
+    await closed("one source taken back")
+
+
+async def build_on(app, how):
+    """Research and answers made from other research: what the first was made from counts too."""
+    saved = await Saved().make(app, MOVED)
+    place, private = saved.place, {"document": saved.private["document"]}
+    await use(app, "ann", "research", place, None, private)
+    first = await newest_research(app, place)
+    await in_every_table(app, place, first, private)
+    body = {"topic": ASK, "research_ids": [first]} if how == "picked" else {
+        "topic": ASK, "refinement": {"query_type": "DECISION", "answers": [
+            {"id": "action_test", "answer": f"Decide about {private['document'][1]}"}]}}
+    await app.ask("ann", "POST", f"/workspaces/{place}/research", body)
+    second = await newest_research(app, place)
+    chat = await app.chat("ann", place)
+    await use(app, "ann", "chat", place, chat, {"research": (first, "")})
+    text = (await look_at_research(app, "ann", place, second))["single"]
+    say(f"built on research, {how}: the first one is used", second != first and bool(told(private, text)))
+    await saved.lose()
+    text = str(await look_at_research(app, "bob", place, second)) + str(await said_so_far(app, "bob", place, chat))
+    say(f"built on research, {how}, moved away: {told(private, text) or 'none'}", not told(private, text))
+
+
+async def built_on_research(app):
+    await build_on(app, "questions filled in from it")
+
+
+async def earlier_research_is_used(app):
+    """Research picked for new research reaches the AI, from another workspace too, and the same rule holds."""
+    for case in CASES[:3]:
+        await saved_research(app, case)
+    await build_on(app, "picked")
+    saved = await Saved().make(app, CASES[0])
+    for person in ("ann", "bob"):
+        await use(app, person, "research", saved.place, None, saved.open)
+        number = await newest_research(app, saved.place)
+        _, _, sent = await use(app, person, "research", saved.place, None, {"research": (number, "")})
+        say(f"open research, {person} can build on it", bool(told(saved.open, sent)))
+
+
+async def spoken_words(app):
+    """What was just said near one person's microphone is nobody else's: the answer is for the person who asked."""
+    place = await app.workspace("ann", "bob")
+    heard = {"spoken": (0, "private-spoken-0a1b2c3d")}
+    for asker, other in (("ann", "bob"), ("bob", "ann")):
+        await app.ask(asker, "POST", f"/workspaces/{place}/live-qa", {
+            "question": ASK, "transcript_context": heard["spoken"][1]})
+        number = await app.sql("SELECT max(id) FROM live_qa_sessions WHERE workspace_id = $1", place)
+        path = f"/workspaces/{place}/live-qa/{number}/entries"
+        _, text, _ = await app.ask(asker, "GET", path)
+        say(f"spoken words, {asker} asked and sees the answer", bool(told(heard, text)))
+        _, text, _ = await app.ask(other, "GET", path)
+        say(f"spoken words, {other} sees the question only: {told(heard, text) or 'none'}",
+            not told(heard, text) and ASK in text and HIDDEN in json.loads(text)[0]["answer"])
+    saved = await Saved().make(app, MOVED)
+    await app.ask("ann", "POST", f"/workspaces/{saved.place}/live-qa", {
+        "question": ASK, "transcript_context": heard["spoken"][1], "document_ids": [saved.private["document"][0]]})
+    number = await app.sql("SELECT max(id) FROM live_qa_sessions WHERE workspace_id = $1", saved.place)
+    path = f"/workspaces/{saved.place}/live-qa/{number}/entries"
+    _, text, _ = await app.ask("ann", "GET", path)
+    say("spoken words and a document, Ann sees the answer", bool(told(saved.private, text)))
+    await app.sql("DELETE FROM documents WHERE id = $1", saved.private["document"][0])
+    _, text, _ = await app.ask("ann", "GET", path)
+    say("spoken words and a document she can't open any more: hidden from Ann, who asked",
+        not told({**heard, **saved.private}, text) and HIDDEN in json.loads(text)[0]["answer"])
+
+
+async def start_again(app):
+    await app.pool.close()
+    await app.main.init_db()  # what the app does when it starts
+    app.pool = app.main.app.state.db_pool
+
+
+async def live_answers_from_before(app):
+    """They name what was found for them. That is enough only when every source has its number and nobody was heard."""
+    saved = await Saved().make(app, MOVED)
+    place = saved.place
+    cases = {"open sources": (saved.open, {}, ("ann", "bob")), "private sources": (saved.private, {}, ("ann",)),
+             "a source without a number": (saved.open, {}, ()),
+             "older research": ({"research": saved.open["research"]}, {}, ()),
+             "spoken words": (saved.open, {"transcript_context": "somebody said this"}, ())}
+    sessions = {}
+    for name, (items, more, _) in cases.items():
+        await app.ask("ann", "POST", f"/workspaces/{place}/live-qa", {"question": ASK, **picks(items, PLAIN), **more})
+        sessions[name] = await app.sql("SELECT max(id) FROM live_qa_sessions WHERE workspace_id = $1", place)
+    await app.sql("UPDATE live_qa_entries SET sources = sources || '[{\"type\": \"document\", \"name\": \"x\"}]'::jsonb"
+                  " WHERE session_id = $1", sessions["a source without a number"])
+    first = await app.workspace("ann")
+    older = (await app.items(first, "ann", "open"))["research"][0]
+    await app.sql("UPDATE research_sessions SET built_from = NULL,"
+                  " source_document_refs = '[{\"document_id\": 0, \"snippet\": \"x\"}]' WHERE id = $1", older)
+    await app.sql("UPDATE live_qa_entries SET sources = jsonb_build_array(jsonb_build_object('type', 'research', 'id',"
+                  " $2::int, 'name', 'x')) WHERE session_id = $1", sessions["older research"], older)
+    await saved.lose()
+    for column in ("built_from", "only_for"):
+        await app.sql(f"ALTER TABLE live_qa_entries DROP COLUMN IF EXISTS {column}")
+
+    async def answer(person, name):
+        text = (await app.ask(person, "GET", f"/workspaces/{place}/live-qa/{sessions[name]}/entries"))[1]
+        return json.loads(text)[0]["answer"]
+
+    for again in ("", ", after another start"):
+        await start_again(app)
+        for name, (items, _, readers) in cases.items():
+            for person in ("ann", "bob"):
+                text = await answer(person, name)
+                say(f"live answers from before{again}, {name}, {person} {'sees it' if person in readers else 'does not'}",
+                    bool(told(items, text)) == (person in readers))
+    for name in ("a source without a number", "spoken words"):
+        say(f"live answers from before, {name}: Ann is told why", UNKNOWN in await answer("ann", name))
+    if not await has_column(app, "built_from", "live_qa_entries"):
+        return say("live answers from before: the app keeps what they were made from", False)
+    held = await app.sql("SELECT string_agg(answer, ' ') FROM live_qa_entries WHERE built_from IS NULL")
+    say("live answers from before: the hidden ones are still in the database", bool(told(saved.open, held or "")))
+
+
+async def research_from_before(app):
+    """Research of that time does not name the meetings it used: it is hidden from everybody.
+
+    Only a finished report without any trace of a source, a refinement or a task was made from the web alone. The first
+    version in the repository, of 23 April 2026, already saved those traces; of older ones nobody knows.
+    """
+    saved = await Saved().make(app, MOVED)
+    place, private = saved.place, {kind: saved.private[kind] for kind in ("meeting", "document")}
+    await use(app, "ann", "research", place, None, private)
+    number = await newest_research(app, place)
+    await in_every_table(app, place, number, private)
+    await app.sql("UPDATE research_sessions SET built_from = NULL WHERE id = $1", number)
+    await start_again(app)
+    for person in ("ann", "bob"):
+        await research_is_closed(app, person, place, number, private, "research from before", UNKNOWN)
+    held = await app.sql("SELECT content FROM research_sessions WHERE id = $1", number)
+    say("research from before: it is still in the database", bool(told(private, held)))
+
+    found = {"web": (0, "open-web-0a1b2c3d")}
+    for trace, change in {
+        "none": "", "a source was quoted": "source_document_refs = '[{\"document_id\": 0, \"snippet\": \"x\"}]'",
+        "other research was used": "source_research_ids = '[1]'",
+        "a refinement": "refinement = '{\"refined_question\": \"x\"}'", "a task": "linked_todo_id = 'x'",
+        "older than the repository": "created_at = '2026-04-22'", "not finished": "status = 'failed'",
+    }.items():
+        await use(app, "ann", "research", place, None, {})
+        number = await newest_research(app, place)
+        await app.sql("UPDATE research_sessions SET built_from = NULL, summary = $2, content = $2"
+                      f"{', ' if change else ''}{change} WHERE id = $1", number, found["web"][1])
+        for person in ("ann", "bob"):
+            pages = await look_at_research(app, person, place, number)
+            shown = [bool(told(found, pages[name])) for name in ("list", "single")]
+            say(f"web research from before, trace: {trace}, {person} {'does not see' if change else 'sees'} it",
+                shown == [not change] * 2)
+        if not change:
+            _, _, sent = await use(app, "bob", "live questions", place, None, {"research": (number, "")})
+            say("web research from before, trace: none, it can be used", bool(told(found, sent)))
+        await app.sql("DELETE FROM research_sessions WHERE id = $1", number)
 
 
 async def run(folder, database):
@@ -456,13 +749,14 @@ async def run(folder, database):
     colossus_svc.link_status, colossus_svc.send_with_key = link_status, forward
     await app.sql("ALTER SYSTEM SET synchronous_commit = off")  # faster; this database is thrown away
     await app.sql("SELECT pg_reload_conf()")
-    for person in ("ann", "bob"):
+    for person in ("ann", "bob", "cid"):
         await app.sql("INSERT INTO users (id, email, name) VALUES ($1, $1 || '@example.com', $1)", person)
         await app.sql("INSERT INTO user_tokens (user_id, colossus_connect_token) VALUES ($1, 'stand-in')", person)
     await app.sql("ALTER TABLE workspaces ALTER COLUMN colossus_deployment_id SET DEFAULT gen_random_uuid()::text")
     only = sys.argv[1:]
-    for part in (named_by_number, one_item, open_answers_stay, picked_item_deleted, typed_questions, saved_chats,
-                 saved_live_and_research, chats_from_before):
+    for part in (named_by_number, one_item, open_answers_stay, picked_item_deleted, typed_questions, saved_chats, research_in_a_chat,
+                 saved_live_and_research, shared_outside, built_on_research, spoken_words, live_answers_from_before,
+                 research_from_before, earlier_research_is_used, chats_from_before):
         if not only or part.__name__ in only:
             await part(app)
     recorder.shutdown()
