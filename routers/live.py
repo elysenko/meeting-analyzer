@@ -34,6 +34,7 @@ from services.llm_prefs import _resolve_task_llm
 from services.llm_prefs_svc import _get_workspace_llm_preferences
 from services.meetings_svc import analyze_with_llm as _meetings_analyze_with_llm
 from services.meetings_svc import save_meeting as _meetings_save_meeting
+from services.saved_tasks import union
 from services.text_svc import _excerpt_text, SentenceBuffer
 from services.utils import _json_line
 from services.workspace_svc import _ensure_user_workspace
@@ -355,17 +356,14 @@ async def ws_tts_stream(ws: WebSocket):
         system_prompt = prepared["system_prompt"]
         warned = prepared["warned"]
         latest_user_message = prepared["latest_user_message"]
+        built_from = prepared["built_from"]
         if latest_user_message:
             await _chat_svc.append_chat_session_message(pool, workspace_id, chat_session_id, "user", latest_user_message)
         if messages:
             history_messages = prepared["messages"]
         else:
-            history_rows = await _chat_svc.list_chat_session_messages(pool, workspace_id, chat_session_id)
-            history_messages = [
-                {"role": item["role"], "content": item["content"]}
-                for item in history_rows
-                if item.get("role") in {"user", "assistant"}
-            ]
+            history_messages, earlier = await _chat_svc.chat_history_for_ai(pool, workspace_id, chat_session_id)
+            built_from = union(built_from, earlier)
 
         if warned:
             await ws.send_json({"type": "warning", "message": "Context exceeded limit. Some transcripts were excluded."})
@@ -408,7 +406,7 @@ async def ws_tts_stream(ws: WebSocket):
             await ws.send_json({"type": "sentence", "text": remaining})
             await synthesize_and_send(remaining, ws)
 
-        stored_message = await _chat_svc.append_chat_session_message(pool, workspace_id, chat_session_id, "assistant", "".join(text_parts))
+        stored_message = await _chat_svc.append_chat_session_message(pool, workspace_id, chat_session_id, "assistant", "".join(text_parts), built_from=built_from)
         await ws.send_json({"type": "done", "full_text": "".join(text_parts), "message": stored_message})
 
     except WebSocketDisconnect:

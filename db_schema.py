@@ -672,6 +672,9 @@ async def init_db(database_url: str) -> asyncpg.Pool:
             ON workspace_chat_messages(chat_session_id, id)
         """)
         await conn.execute("ALTER TABLE workspace_chat_messages ADD COLUMN IF NOT EXISTS attachment_ids JSONB NOT NULL DEFAULT '[]'")
+        # Older lines stay empty: a share that ended leaves no trace, so nobody can tell who might read what they used.
+        await conn.execute("ALTER TABLE workspace_chat_messages ADD COLUMN IF NOT EXISTS built_from JSONB")
+        await conn.execute("ALTER TABLE workspace_chat_messages ADD COLUMN IF NOT EXISTS asked_by TEXT")
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS chat_session_attachments (
                 id SERIAL PRIMARY KEY,

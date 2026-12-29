@@ -20,6 +20,7 @@ from services.documents_svc import (
     retrieve_meeting_evidence as _retrieve_meeting_evidence,
 )
 from services.research_svc import serialize_research_row as _serialize_research_row
+from services.saved_tasks import reach_of
 from services.text_svc import _excerpt_text, _json_line, _render_markdown_html
 from services.workspace_svc import _ensure_user_workspace
 
@@ -198,6 +199,13 @@ async def create_research_session(request: Request, workspace_id: int, body: Res
     async def stream():
         yield json.dumps({"research_id": research_id, "status": f"Starting {mode} research..."}) + "\n"
         try:
+            built_from = None
+            if body.chat_session_id:
+                reach = await reach_of(
+                    pool, [], [{"meeting": body.meeting_ids or [], "document": body.document_ids or []}],
+                    body.research_ids or [],
+                )
+                built_from = reach.record(body.meeting_ids or [], body.document_ids or [], body.research_ids or [])
             refinement_contract = None
             normalized_refinement = _research_svc._normalize_research_refinement(body.refinement)
             if normalized_refinement:
@@ -312,6 +320,7 @@ async def create_research_session(request: Request, workspace_id: int, body: Res
                     chat_content = f"**Research: {result['title']}**\n\n{result.get('content') or result.get('summary', '')}{sources_md}"
                     await _chat_svc.append_chat_session_message(
                         pool, workspace_id, body.chat_session_id, "assistant", chat_content,
+                        built_from=built_from,
                     )
                 except Exception as _persist_exc:
                     logger.warning("Failed to persist research result to chat session %s: %s", body.chat_session_id, _persist_exc)
