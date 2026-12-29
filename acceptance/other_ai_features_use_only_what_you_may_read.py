@@ -608,6 +608,150 @@ async def topics_from_a_task(app):
             await research_is_closed(app, person, place, number, words, "topics from a task", HIDDEN)
 
 
+async def answers_from_a_todo(app):
+    """A report, a chat answer and a live answer each used a to-do. One out of a meeting closes with that meeting."""
+    for lost in (MOVED, "deleted", "typed by hand"):
+        for way in ("made for it", "picked"):
+            await one_answer_each(app, lost, way, ("chat", "live questions"))
+
+
+# What can become of a to-do itself, and whether Ann, who may read all meetings here, still gets what was made from it.
+UNCLEAR = {
+    "typed by hand, then deleted": False,
+    "gone from its meeting's list": False,
+    "without its link to a meeting": False,
+    "moved to a private meeting": True,
+    "moved out of a meeting that is private now": True,
+    "in a meeting listed anew and then moved away": True,
+}
+
+
+async def todo_gone_or_moved(app):
+    """When nobody can tell where a to-do is from, it is hidden. That it was typed by hand has to be certain."""
+    for lost in UNCLEAR:
+        for way in ("made for it", "picked"):
+            await one_answer_each(app, lost, way, ("chat", "live questions"))
+
+
+async def happens(app, lost, todo, meeting, home, place):
+    number = int(todo.split(":")[1])
+    other = json.dumps([{"task": "Water the plants"}, {"task": "Call the bank"}])
+    if lost == "typed by hand, then deleted":
+        await app.sql("DELETE FROM workspace_todos WHERE id = $1", number)
+    elif lost == "gone from its meeting's list":
+        await app.sql("UPDATE meetings SET todos = '[]', action_items = '[]' WHERE id = $1", meeting)
+    elif lost == "without its link to a meeting":
+        await app.sql("UPDATE workspace_todos SET source_meeting_id = NULL WHERE id = $1", number)
+    elif lost == "in a meeting listed anew and then moved away":
+        await app.sql("UPDATE meetings SET todos = $1::jsonb, workspace_id = $2 WHERE id = $3", other, home, meeting)
+    else:
+        to_private = lost == "moved to a private meeting"
+        new = await app.sql(
+            "INSERT INTO meetings (title, summary, transcript, workspace_id, user_id)"
+            " VALUES ('Another', 'Another', 'Another', $1, 'ann') RETURNING id", home if to_private else place)
+        await app.sql("UPDATE workspace_todos SET source_meeting_id = $1 WHERE id = $2", new, number)
+        if not to_private:
+            await app.sql("UPDATE meetings SET workspace_id = $1 WHERE id = $2", home, meeting)
+
+
+async def reports_from_a_todo(app):
+    """The same for a report built on the task's research."""
+    for lost in (MOVED, "deleted", "typed by hand"):
+        await one_answer_each(app, lost, "picked", ("research",))
+
+
+async def one_answer_each(app, lost, way, features):
+    asker = "bob"
+    label = f"to-do {way}, {'its meeting ' if lost in (MOVED, 'deleted') else ''}{lost}"
+    in_a_list = lost in (MOVED, "deleted", "gone from its meeting's list", "in a meeting listed anew and then moved away")
+    place, home = await app.workspace("ann", "bob"), await app.workspace("ann")
+    words = {"to-do": (0, f"private-todo-{uuid.uuid4().hex[:8]}")}
+    inside, sentence = f"/workspaces/{place}", f"Write about {words['to-do'][1]}"
+    meeting = await app.sql(
+        "INSERT INTO meetings (title, summary, transcript, todos, workspace_id, user_id)"
+        " VALUES ('A talk', 'A talk', 'A talk', $1::jsonb, $2, 'ann') RETURNING id",
+        json.dumps([{"task": sentence}] if in_a_list else []), place)
+    todo = f"meeting:{meeting}:0"
+    if not in_a_list:
+        todo = json.loads((await app.ask("ann", "POST", f"{inside}/todos", {"task": sentence}))[1])["todo"]["id"]
+        if "typed by hand" not in lost:
+            await app.sql("UPDATE workspace_todos SET source_type = 'meeting', source_meeting_id = $1 WHERE id = $2",
+                          meeting, int(todo.split(":")[1]))
+    base = f"{inside}/generate/tasks"
+    made_for = todo
+    if way == "picked":
+        _, text, _ = await app.ask("ann", "POST", f"{inside}/todos", {"task": "Write the plan"})
+        made_for = json.loads(text)["todo"]["id"]
+    task = json.loads((await app.ask("ann", "POST", base, {"todo_id": made_for}))[1])["id"]
+    await app.ask("ann", "PATCH", f"{base}/{task}",
+                  {"selected_meeting_ids": [], "selected_todo_ids": [todo] if way == "picked" else []})
+    await app.ask("ann", "POST", f"{base}/{task}/research", {})
+    source = await app.sql("SELECT max(id) FROM research_sessions WHERE workspace_id = $1 AND status = 'completed'"
+                           " AND linked_todo_id = $2", place, made_for)
+
+    chat = await app.chat(asker, place)
+    for feature in features:
+        _, _, sent = await use(app, asker, feature, place, chat, {"research": (source, "")})
+        say(f"{label}, before: {feature} used it", bool(told(words, sent)))
+    report = await newest_research(app, place)
+    live = await app.sql("SELECT max(id) FROM live_qa_sessions WHERE workspace_id = $1", place)
+    page = await said_so_far(app, asker, place, chat)
+
+    async def shown_to(person):
+        """What the pages give of the task's own research and of each answer."""
+        paths = {"chat": f"chat/sessions/{chat}", "live questions": f"live-qa/{live}/entries", "research": f"research/{report}"}
+        paths = {"the task's research": f"research/{source}", **{name: paths[name] for name in features}}
+        return {name: (await app.ask(person, "GET", f"{inside}/{path}"))[1] for name, path in paths.items()}
+
+    for name, text in (await shown_to("bob")).items():
+        say(f"{label}, before: Bob sees {name}", bool(told(words, text)))
+    if lost == MOVED:
+        await app.sql("UPDATE meetings SET workspace_id = $1 WHERE id = $2", home, meeting)
+    elif lost == "deleted":
+        await app.sql("DELETE FROM meetings WHERE id = $1", meeting)
+    elif lost in UNCLEAR:
+        await happens(app, lost, todo, meeting, home, place)
+    for person in ("ann", "bob"):
+        stays = lost == "typed by hand" or (person == "ann" and (lost == MOVED or UNCLEAR.get(lost, False)))
+        for name, text in (await shown_to(person)).items():
+            say(f"{label}, {name}, {person}: {'still there' if stays else 'hidden'}",
+                bool(told(words, text)) == stays and (stays or HIDDEN in text))
+        if "chat" in features:
+            _, _, sent = await as_the_page(app, person, place, chat, {}, page)
+            say(f"{label}, sent along when {person} asks on: {told(words, sent) or 'none'}",
+                bool(sent) and bool(told(words, sent)) == stays)
+        if not stays:
+            if "research" in features:
+                await research_is_closed(app, person, place, report, words, f"{label}, report", HIDDEN,
+                                         ASK if person == asker else None)
+            await research_is_closed(app, person, place, source, words, f"{label}, the task's research", HIDDEN)
+
+
+async def todo_named_by_number(app):
+    """Bob names a to-do out of Ann's private meeting: refused, like the meeting itself."""
+    home, place = await app.workspace("ann"), await app.workspace("bob")
+    words = {"to-do": (0, f"private-todo-{uuid.uuid4().hex[:8]}")}
+    meeting = await app.sql(
+        "INSERT INTO meetings (title, summary, transcript, todos, workspace_id, user_id)"
+        " VALUES ('A talk', 'A talk', 'A talk', $1::jsonb, $2, 'ann') RETURNING id",
+        json.dumps([{"task": f"Write about {words['to-do'][1]}"}]), home)
+    inside = f"/workspaces/{place}"
+    typed = json.loads((await app.ask("bob", "POST", f"{inside}/todos", {"task": "Write the plan"}))[1])["todo"]["id"]
+    task = json.loads((await app.ask("bob", "POST", f"{inside}/generate/tasks", {"todo_id": typed}))[1])["id"]
+    for todo in (f"meeting:{meeting}:0", f"{meeting}:1"):
+        for name, method, path, body in (
+            ("older generate", "POST", f"{inside}/generate", {"prompt": ASK, "include_todo_ids": [typed, todo]}),
+            ("new task", "POST", f"{inside}/generate/tasks", {"todo_id": todo}),
+            ("task", "PATCH", f"{inside}/generate/tasks/{task}", {"selected_todo_ids": [typed, todo]}),
+            ("to-do", "GET", f"{inside}/todos/{todo}", None),
+        ):
+            status, text, sent = await app.ask("bob", method, path, body)
+            say(f"to-do {todo.replace(str(meeting), 'N')} named in {name}: {told(words, text + sent) or 'none'}, {status}",
+                status == 404 and not told(words, text + sent))
+    status, _, sent = await app.ask("bob", "POST", f"{inside}/generate", {"prompt": ASK, "include_todo_ids": [typed]})
+    say(f"his own typed to-do is used: {status}", status == 200 and "Write the plan" in sent)
+
+
 async def shared_outside(app):
     """Cid is in none of Ann's workspaces. A report shared with him says something only while its sources are his too."""
     saved = await Saved().make(app, MOVED)
@@ -853,7 +997,8 @@ async def run(folder, database):
     await app.sql("ALTER TABLE workspaces ALTER COLUMN colossus_deployment_id SET DEFAULT gen_random_uuid()::text")
     only = sys.argv[1:]
     for part in (named_by_number, one_item, open_answers_stay, picked_item_deleted, typed_questions, saved_chats, research_in_a_chat,
-                 saved_live_and_research, titles_and_topics, topics_from_a_task, shared_outside, built_on_research,
+                 saved_live_and_research, titles_and_topics, topics_from_a_task,
+                 answers_from_a_todo, todo_gone_or_moved, reports_from_a_todo, todo_named_by_number, shared_outside, built_on_research,
                  spoken_words, live_answers_from_before,
                  research_from_before, earlier_research_is_used, chats_from_before):
         if not only or part.__name__ in only:
