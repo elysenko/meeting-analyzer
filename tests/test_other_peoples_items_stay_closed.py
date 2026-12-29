@@ -88,6 +88,11 @@ class Pool:
         row = self.db.execute(sql, {str(place): value for place, value in enumerate(values, 1)}).fetchone()
         return row and row[0]
 
+    async def fetch(self, sql, person, numbers):
+        places = ", ".join(str(int(number)) for number in numbers)
+        rows = self.db.execute(sql.replace("= ANY($2::bigint[])", f"IN ({places})"), {"1": person}).fetchall()
+        return [{"id": row[0]} for row in rows]
+
 
 class Connection:
     """A live connection, or with a method a request."""
@@ -201,6 +206,17 @@ class OtherPeoplesItems(unittest.TestCase):
         self.assertEqual(self.status(self.access.check_sent(live, {"workspace_id": 10, "meeting_ids": [10]})), 200)
         handler = next(node for path, node, _ in routes(MAIN) if path == "/ws/tts-stream")
         self.assertRegex(ast.unparse(handler), r"_ensure_ws_user_workspace\(ws, workspace_id\)\s+await check_sent\(ws, request\)")
+
+    def test_saved_numbers_are_read_by_the_same_rules_for_whoever_asked_last(self):
+        async def look(who):
+            await self.access.check_items(Request("GET", self.pool, who))
+            # Work a route starts must still know who asked.
+            return await asyncio.create_task(self.access.readable(self.pool, "meeting", [0, 1, 2, 3, 5, 10]))
+
+        for who, numbers in (("ann", {1, 2}), ("cam", {1}), ("dan", {2}), ("bob", {10}), (None, set())):
+            with self.subTest(who=who):
+                self.assertEqual(asyncio.run(look(who)), numbers)
+        self.assertEqual(asyncio.run(self.access.readable(self.pool, "meeting", [1, 10])), set())
 
     def test_every_route_is_behind_the_check(self):
         app = next(node.value for node in MAIN.body if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "app")

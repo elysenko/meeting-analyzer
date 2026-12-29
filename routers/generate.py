@@ -20,6 +20,7 @@ from models import (
     GenerateTaskQuestionResearchRequest, GenerateTaskResearchRequest,
     GenerateTaskUpdateRequest, QuestionChatRequest,
 )
+from services import saved_tasks
 from services.llm_prefs import _resolve_task_llm
 from services.llm_prefs_svc import _get_workspace_llm_preferences
 from services.research_svc import _get_template_config
@@ -89,25 +90,25 @@ async def list_generate_tasks(request: Request, workspace_id: int):
 @router.post("/workspaces/{workspace_id}/generate/tasks")
 async def create_generate_task(request: Request, workspace_id: int, body: GenerateTaskCreateRequest):
     await _ensure_user_workspace(request, workspace_id)
-    return await _create_or_get_generate_task_session(
+    return saved_tasks.for_page(await _create_or_get_generate_task_session(
         workspace_id,
         body.todo_id,
         body.artifact_template,
         body.output_type,
         reset_setup=body.reset_setup,
-    )
+    ))
 
 
 @router.get("/workspaces/{workspace_id}/generate/tasks/{task_id}")
 async def get_generate_task(request: Request, workspace_id: int, task_id: int, run_id: int | None = None):
     await _ensure_user_workspace(request, workspace_id)
-    return await _get_generate_task_session(workspace_id, task_id, run_id=run_id)
+    return saved_tasks.for_page(await _get_generate_task_session(workspace_id, task_id, run_id=run_id))
 
 
 @router.patch("/workspaces/{workspace_id}/generate/tasks/{task_id}")
 async def patch_generate_task(request: Request, workspace_id: int, task_id: int, body: GenerateTaskUpdateRequest):
     await _ensure_user_workspace(request, workspace_id)
-    return await _update_generate_task_session_row(workspace_id, task_id, body)
+    return saved_tasks.for_page(await _update_generate_task_session_row(workspace_id, task_id, body))
 
 
 @router.delete("/workspaces/{workspace_id}/generate/tasks/{task_id}")
@@ -122,19 +123,19 @@ async def reset_generate_task_step_endpoint(request: Request, workspace_id: int,
     if step not in ("setup", "research", "intake", "review"):
         raise HTTPException(status_code=400, detail="Invalid step")
     await _ensure_user_workspace(request, workspace_id)
-    return await _reset_generate_task_step(workspace_id, task_id, step)
+    return saved_tasks.for_page(await _reset_generate_task_step(workspace_id, task_id, step))
 
 
 @router.post("/workspaces/{workspace_id}/generate/tasks/{task_id}/runs/{run_id}/fork")
 async def fork_generate_task_run(request: Request, workspace_id: int, task_id: int, run_id: int):
     await _ensure_user_workspace(request, workspace_id)
-    return await _fork_generate_task_run(workspace_id, task_id, run_id)
+    return saved_tasks.for_page(await _fork_generate_task_run(workspace_id, task_id, run_id))
 
 
 @router.delete("/workspaces/{workspace_id}/generate/tasks/{task_id}/runs/{run_id}")
 async def delete_generate_task_run(request: Request, workspace_id: int, task_id: int, run_id: int):
     await _ensure_user_workspace(request, workspace_id)
-    return await _delete_generate_task_run(workspace_id, task_id, run_id)
+    return saved_tasks.for_page(await _delete_generate_task_run(workspace_id, task_id, run_id))
 
 
 # ---------------------------------------------------------------------------
@@ -153,7 +154,7 @@ async def refresh_generate_task_branding(request: Request, workspace_id: int, ta
         task_id,
         GenerateTaskUpdateRequest(website_url=branding["website_url"], branding=merged),
     )
-    return await _get_generate_task_session(workspace_id, task_id)
+    return saved_tasks.for_page(await _get_generate_task_session(workspace_id, task_id))
 
 
 # ---------------------------------------------------------------------------
@@ -211,7 +212,8 @@ async def refine_generate_task_research(request: Request, workspace_id: int, tas
 async def generate_task_questions(request: Request, workspace_id: int, task_id: int):
     await _ensure_user_workspace(request, workspace_id)
     session = await _get_generate_task_session(workspace_id, task_id)
-    return await _derive_generate_run_intake(workspace_id, task_id, session)
+    result = await _derive_generate_run_intake(workspace_id, task_id, session)
+    return {**result, "session": saved_tasks.for_page(result["session"])}
 
 
 @router.post("/workspaces/{workspace_id}/generate/tasks/{task_id}/template/refine")
@@ -268,24 +270,21 @@ Only return valid JSON - no markdown, no code blocks."""
         updated_draft = _normalize_generate_template_draft(template_draft)
         assistant_message = "I wasn't able to update the outline structure. Could you rephrase your request?"
     now_iso = datetime.now(timezone.utc).isoformat()
-    chat_history.append({"role": "user", "content": user_message, "ts": now_iso})
-    chat_history.append({"role": "assistant", "content": assistant_message, "ts": now_iso})
     await _update_generate_task_session_row(
         workspace_id,
         task_id,
         GenerateTaskUpdateRequest(template_draft=updated_draft),
+        built_from=session["sources"],
     )
-    async with request.app.state.db_pool.acquire() as conn:
-        await conn.execute(
-            "UPDATE generate_task_sessions SET template_chat_history = $1::jsonb, updated_at = NOW() WHERE id = $2",
-            json.dumps(chat_history),
-            task_id,
-        )
+    await saved_tasks.add_to_chat(request.app.state.db_pool, task_id, [
+        {"role": "user", "content": user_message, "ts": now_iso},
+        {"role": "assistant", "content": assistant_message, "ts": now_iso, "built_from": session["sources"]},
+    ])
     refreshed_session = await _get_generate_task_session(workspace_id, task_id)
     return {
         "assistant_message": assistant_message,
         "template_draft": updated_draft,
-        "session": refreshed_session,
+        "session": saved_tasks.for_page(refreshed_session),
     }
 
 
@@ -325,6 +324,7 @@ async def add_custom_section(request: Request, workspace_id: int, task_id: int, 
     await _update_generate_task_session_row(
         workspace_id, task_id,
         GenerateTaskUpdateRequest(question_plan=updated_plan, answers=answers_update or None),
+        built_from=session["sources"],
     )
     session = await _get_generate_task_session(workspace_id, task_id)
     autofill_answers, answer_evidence = await _generate_task_answer_autofill(
@@ -342,12 +342,13 @@ async def add_custom_section(request: Request, workspace_id: int, task_id: int, 
                 answer_evidence=answer_evidence,
                 answer_meta=answer_meta,
             ),
+            built_from=session["sources"],
         )
     updated_session = await _get_generate_task_session(workspace_id, task_id)
     return {
         "section_key": section_key,
         "autofill_answer": autofill_answers.get(section_key, ""),
-        "session": updated_session,
+        "session": saved_tasks.for_page(updated_session),
     }
 
 
@@ -401,9 +402,10 @@ async def autofill_generate_task_answers(request: Request, workspace_id: int, ta
                 question_research=question_research_update,
                 current_step="intake",
             ),
+            built_from=session["sources"],
         )
-        return {"ok": True, "answers": answers, "conflicts": conflicts, "session": updated}
-    return {"ok": True, "answers": {}, "conflicts": conflicts, "session": session}
+        return {"ok": True, "answers": answers, "conflicts": conflicts, "session": saved_tasks.for_page(updated)}
+    return {"ok": True, "answers": {}, "conflicts": conflicts, "session": saved_tasks.for_page(session)}
 
 
 @router.post("/workspaces/{workspace_id}/generate/tasks/{task_id}/question-research")
