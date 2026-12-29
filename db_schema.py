@@ -104,6 +104,26 @@ async def _fill_in_built_from(conn) -> None:
                 "UPDATE research_sessions SET built_from = $1::jsonb WHERE id = $2", saved(made_from), item["id"])
 
 
+async def _fill_in_live_answers(conn) -> None:
+    """Record what older live answers were made from, when all their sources are named. The others stay hidden."""
+    rows = await conn.fetch("""
+        SELECT id, sources FROM live_qa_entries WHERE built_from IS NULL AND COALESCE(transcript_context, '') = ''
+    """)
+    for row in rows:
+        made_from: dict[str, set[int]] = {}
+        sources = _json_list(row["sources"])
+        for source in sources:
+            kind, number = (source.get("type"), source.get("id")) if isinstance(source, dict) else (None, None)
+            if kind not in ("meeting", "document", "research") or type(number) is not int:
+                break
+            made_from.setdefault(kind, set()).add(number)
+        else:
+            if sources:
+                await conn.execute(
+                    "UPDATE live_qa_entries SET built_from = $1::jsonb WHERE id = $2",
+                    json.dumps({kind: sorted(numbers) for kind, numbers in made_from.items()}), row["id"])
+
+
 async def init_db(database_url: str) -> asyncpg.Pool:
     """Create connection pool and run schema migrations. Returns the pool."""
     pool = await asyncpg.create_pool(database_url, min_size=1, max_size=5)
@@ -884,6 +904,13 @@ async def init_db(database_url: str) -> asyncpg.Pool:
             CREATE INDEX IF NOT EXISTS idx_live_qa_entries_session
             ON live_qa_entries(session_id)
         """)
+        await conn.execute("""
+            ALTER TABLE live_qa_entries
+            ADD COLUMN IF NOT EXISTS built_from JSONB,
+            ADD COLUMN IF NOT EXISTS only_for TEXT
+        """)
+        async with conn.transaction():
+            await _fill_in_live_answers(conn)
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS upload_jobs (
                 id          SERIAL PRIMARY KEY,

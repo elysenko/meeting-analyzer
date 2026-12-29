@@ -18,6 +18,16 @@ PICKS = {
     "selected_research_ids": "research",
     "related_research_ids": "research",
 }
+# Older research without a record. What it was made from is known only when none of these traces of a source is there.
+# The first version in this repository, of 23 April 2026, already saved them; of older reports nobody knows.
+_RESEARCH_RECORDS = """
+    SELECT id, COALESCE(built_from, CASE
+        WHEN status = 'completed' AND linked_todo_id IS NULL AND created_at >= '2026-04-23T00:00:00Z'
+             AND source_document_refs = '[]'::jsonb AND source_research_ids = '[]'::jsonb
+             AND (refinement IS NULL OR refinement IN ('{}'::jsonb, 'null'::jsonb))
+        THEN jsonb_build_object('research', jsonb_build_array(id)) END) AS built_from
+    FROM research_sessions WHERE id = ANY($1::bigint[])
+"""
 AI_PARTS = ("grounding_pack", "template_draft", "question_plan", "answer_evidence", "answer_meta", "question_research")
 
 
@@ -37,24 +47,44 @@ def union(*records: dict[str, list[int]] | None) -> dict[str, list[int]]:
 
 
 class Reach:
-    """What the person asking may read, of the numbers looked up."""
+    """What the person asking may read, of the numbers looked up. research: number -> its record, None when not known."""
 
-    def __init__(self, may: dict[str, set[int]], exist: dict[str, set[int]], research: dict[int, dict[str, list[int]]]):
+    def __init__(self, may: dict[str, set[int]], exist: dict[str, set[int]],
+                 research: dict[int, dict[str, list[int]] | None]):
         self.may, self.exist, self.research = may, exist, research
 
     def covers(self, record: dict[str, list[int]] | None) -> bool:
         return record is not None and all(set(ids) <= self.may.get(kind, set()) for kind, ids in record.items())
 
     def allows(self, kind: str, number: int) -> bool:
-        return number in self.may[kind] and (kind != "research" or self.covers(self.research.get(number)))
+        return number in self.may[kind]
+
+    def origin(self, number: int) -> dict[str, list[int]]:
+        """What this research was made from. When that is not known its own number stands for it, and closes the rest."""
+        record = self.research.get(number, {})
+        return {"research": [number]} if record is None else record
 
     def record(self, meetings, documents, research) -> dict[str, list[int]]:
         """What an answer made from these picks came from. A pick already deleted adds nothing to an answer."""
         return union(
             {"meeting": self.exist["meeting"].intersection(meetings),
              "document": self.exist["document"].intersection(documents)},
-            *(self.research.get(number) for number in research),
+            *(self.origin(number) for number in research),
         )
+
+
+async def _research_records(pool, numbers: set[int]) -> dict[int, dict[str, list[int]] | None]:
+    """The records of these research items and of all research named in them, as far as they still exist."""
+    records: dict[int, dict[str, list[int]] | None] = {}
+    asked: set[int] = set()
+    while numbers:
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(_RESEARCH_RECORDS, list(numbers))
+        found = {row["id"]: record_of(row["built_from"]) for row in rows}
+        records.update(found)
+        asked |= numbers
+        numbers = set(union(*found.values()).get("research", ())) - asked
+    return records
 
 
 async def reach_of(pool, tasks: list[dict[str, Any]], records=(), research_ids=()) -> Reach:
@@ -66,14 +96,7 @@ async def reach_of(pool, tasks: list[dict[str, Any]], records=(), research_ids=(
         if task.get("linked_research_id"):
             wanted["research"].add(task["linked_research_id"])
     made_from = [*records, *(record_of(task.get("built_from")) for task in tasks)]
-    research = {}
-    if wanted["research"]:
-        async with pool.acquire() as conn:
-            rows = await conn.fetch(
-                "SELECT id, built_from FROM research_sessions WHERE id = ANY($1::bigint[])", list(wanted["research"]))
-        for row in rows:
-            record = record_of(row["built_from"])
-            research[row["id"]] = {"research": [row["id"]]} if record is None else record
+    research = await _research_records(pool, wanted["research"].union(union(*made_from).get("research", ())))
     for kind, ids in union(*made_from, *research.values()).items():
         wanted.setdefault(kind, set()).update(ids)
     may = {kind: await readable(pool, kind, ids) for kind, ids in wanted.items() if kind in RULES}
@@ -85,7 +108,11 @@ async def reach_of(pool, tasks: list[dict[str, Any]], records=(), research_ids=(
                 rows = await conn.fetch(
                     f"SELECT id FROM {RULES[kind][0]} WHERE id = ANY($1::bigint[])", list(closed))
             exist[kind] = may[kind] | {row["id"] for row in rows}
-    return Reach(may, exist, research)
+    reach = Reach(may, exist, research)
+    # Closing one research item can close another that was made from it.
+    while closed := {number for number in may["research"] if not reach.covers(research.get(number))}:
+        may["research"] -= closed
+    return reach
 
 
 async def allowed_research(pool, numbers) -> set[int]:
@@ -100,7 +127,7 @@ def _sources(task: dict[str, Any], reach: Reach) -> dict[str, list[int]]:
     research = [*task["selected_research_ids"], *task["related_research_ids"], task.get("linked_research_id")]
     return union(
         {"meeting": task["selected_meeting_ids"], "document": task["selected_document_ids"]},
-        *(reach.research.get(number) for number in research if number),
+        *(reach.origin(number) for number in research if number),
     )
 
 

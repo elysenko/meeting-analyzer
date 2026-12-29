@@ -26,6 +26,8 @@ from config import (
     RESEARCH_MATCH_STOPWORDS,
     RESEARCH_TYPE_OVERLAYS,
 )
+from services.chat_svc import why_hidden
+from services.saved_tasks import allowed_research, reach_of, union
 from services.text_svc import _excerpt_text, _render_markdown_html
 
 logger = logging.getLogger("meeting-analyzer")
@@ -562,8 +564,10 @@ async def create_research_session(
     linked_todo_id: str | None = None,
     source_research_ids: list[int] | None = None,
     source_document_refs: list[dict[str, Any]] | None = None,
-) -> int:
-    async with pool.acquire() as conn:
+    built_from: dict[str, list[int]],
+) -> tuple[int, dict[str, list[int]]]:
+    """Save a new item. Gives its number, and its record: built_from with that number added."""
+    async with pool.acquire() as conn, conn.transaction():
         row = await conn.fetchrow(
             """INSERT INTO research_sessions (
                     workspace_id, title, topic, mode, research_type, status, linked_todo_id, source_research_ids, source_document_refs
@@ -580,7 +584,10 @@ async def create_research_session(
             json.dumps(source_research_ids or []),
             json.dumps(source_document_refs or []),
         )
-    return row["id"]
+        record = union(built_from, {"research": [row["id"]]})
+        await conn.execute(
+            "UPDATE research_sessions SET built_from = $1::jsonb WHERE id = $2", json.dumps(record), row["id"])
+    return row["id"], record
 
 
 async def update_research_session(
@@ -709,6 +716,21 @@ def serialize_research_row(row: Any) -> dict[str, Any]:
     if data.get("artifact_template"):
         data["template_label"] = _get_template_config(data["artifact_template"])["label"]
     return data
+
+
+async def hide_closed_research(pool, items: list[dict[str, Any]]) -> None:
+    """Empty the items the person asking may not read. Every item needs id, title, topic and linked_todo_id."""
+    reach = await reach_of(pool, [], research_ids=[item["id"] for item in items])
+    for item in items:
+        if reach.allows("research", item["id"]):
+            continue
+        text = why_hidden(reach.research.get(item["id"]))
+        # The AI may have written the topic of research made by a Generate task.
+        topic = "Research" if item["linked_todo_id"] else item["topic"]
+        item.update(
+            hidden=True, title=topic, topic=topic, summary=text, content=text, content_html=_render_markdown_html(text),
+            refinement=None, error=None, sources=[], source_research_ids=[], source_document_refs=[],
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1528,8 +1550,11 @@ async def suggest_related_research_sessions(
             workspace_id,
             exclude_research_id,
         )
+    allowed = await allowed_research(pool, [row["id"] for row in rows])
     ranked = []
     for row in rows:
+        if row["id"] not in allowed:
+            continue
         data = serialize_research_row(row)
         data["score"] = _score_term_overlap(
             topic,
@@ -1543,6 +1568,12 @@ async def suggest_related_research_sessions(
         )
     )
     return ranked
+
+
+async def related_research_for_prefill(pool, workspace_id: int, topic: str) -> list[dict[str, Any]]:
+    """The research whose words go into the prompt that fills in the refinement answers."""
+    related = await suggest_related_research_sessions(pool, workspace_id, topic)
+    return [item for item in related[:4] if item["score"] > 0]
 
 
 async def suggest_refinement_prefill(
