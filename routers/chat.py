@@ -25,6 +25,7 @@ from llm import _call_llm_runner, _llm_runner_proxy_get, _stream_llm_runner
 from services import chat_svc as _chat_svc
 from services.llm_prefs import _resolve_task_llm
 from services.llm_prefs_svc import _get_workspace_llm_preferences
+from services.saved_tasks import union
 from services.streaming import keepalive_sse
 from services.text_svc import _json_default, _json_line, _render_markdown_html
 from services.workspace_svc import _ensure_user_workspace
@@ -133,6 +134,7 @@ async def proxy_chat_turn(request: Request, body: ChatTurnProxyRequest):
             body.chat_session_id,
             "assistant",
             result.get("content", ""),
+            built_from=prepared["built_from"],
         )
 
     response = {
@@ -217,6 +219,7 @@ async def proxy_chat_turn_stream(body: ChatTurnProxyRequest, request: Request):
                 try:
                     await _chat_svc.append_chat_session_message(
                         pool, body.workspace_id, body.chat_session_id, "assistant", assistant_text,
+                        built_from=prepared["built_from"],
                     )
                 except Exception:
                     logger.warning(
@@ -233,6 +236,7 @@ async def proxy_chat_turn_stream(body: ChatTurnProxyRequest, request: Request):
         if body.workspace_id is not None and body.chat_session_id is not None and assistant_text.strip():
             stored_message = await _chat_svc.append_chat_session_message(
                 pool, body.workspace_id, body.chat_session_id, "assistant", assistant_text,
+                built_from=prepared["built_from"],
             )
         done_payload = done_event or {"type": "done", "content": assistant_text}
         if stored_message is not None:
@@ -469,6 +473,7 @@ async def chat_generate_document(
                 and isinstance(msg.get("content"), str)
                 and not msg["content"].startswith("[Retrieved context")
                 and msg["content"].strip() != user_text.strip()
+                and msg["content"] != _chat_svc.LEFT_OUT_QUESTION
             ]
             prior_user_msgs = prior_user_msgs[-10:]
             if prior_user_msgs:
@@ -559,6 +564,7 @@ async def chat_generate_document(
             assistant_content = f"Here's your document: **{filename}**\n\n[Download]({APP_PATH_PREFIX}{download_url})"
             stored_msg = await _chat_svc.append_chat_session_message(
                 pool, workspace_id, session_id, "assistant", assistant_content,
+                built_from=prepared["built_from"],
             )
 
             yield f"data: {json.dumps({'type': 'done', 'document': document, 'download_url': download_url, 'filename': filename, 'format': fmt, 'message': stored_msg}, default=_json_default, ensure_ascii=False)}\n\n"
@@ -607,14 +613,10 @@ async def chat(request: Request, body: ChatRequest):
     await _chat_svc.append_chat_session_message(
         pool, body.workspace_id, body.chat_session_id, "user", body.question.strip(),
     )
-    history_rows = await _chat_svc.list_chat_session_messages(
+    history_messages, earlier = await _chat_svc.chat_history_for_ai(
         pool, body.workspace_id, body.chat_session_id,
     )
-    history_messages = [
-        {"role": item["role"], "content": item["content"]}
-        for item in history_rows
-        if item.get("role") in {"user", "assistant"}
-    ]
+    built_from = union(prepared["built_from"], earlier)
     chat_preferences = await _get_workspace_llm_preferences(pool, body.workspace_id)
     chat_provider, chat_model = _resolve_task_llm(chat_preferences, "chat")
 
@@ -644,12 +646,13 @@ async def chat(request: Request, body: ChatRequest):
             if assistant_text.strip():
                 await _chat_svc.append_chat_session_message(
                     pool, body.workspace_id, body.chat_session_id, "assistant", assistant_text,
+                    built_from=built_from,
                 )
             yield json.dumps({"error": str(e)}) + "\n"
             return
 
         stored_message = await _chat_svc.append_chat_session_message(
-            pool, body.workspace_id, body.chat_session_id, "assistant", assistant_text,
+            pool, body.workspace_id, body.chat_session_id, "assistant", assistant_text, built_from=built_from,
         )
         yield _json_line({"done": True, "message": stored_message})
 
