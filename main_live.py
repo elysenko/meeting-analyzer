@@ -3926,18 +3926,6 @@ async def delete_workspace_todo(request: Request, workspace_id: int, todo_id: st
         )
         if result == "DELETE 0":
             raise HTTPException(status_code=404, detail="To-do not found")
-        # Clean up any associated generate task session and its runs
-        session_row = await conn.fetchrow(
-            "SELECT id FROM generate_task_sessions WHERE workspace_id = $1 AND todo_id = $2",
-            workspace_id, todo_id,
-        )
-        if session_row:
-            await conn.execute(
-                "DELETE FROM generate_task_runs WHERE session_id = $1", session_row["id"]
-            )
-            await conn.execute(
-                "DELETE FROM generate_task_sessions WHERE id = $1", session_row["id"]
-            )
     return {"ok": True}
 
 
