@@ -58,9 +58,9 @@ async def _fill_in_built_from(conn) -> None:
         for number in (*_json_list(run["selected_research_ids"]), *_json_list(run["related_research_ids"]),
                        run["grounding_research_id"]):
             if number:
-                add_research(made_from, number, (run["workspace_id"], run["todo_id"]), seen)
+                add_research(made_from, number, seen)
 
-    def add_research(made_from, number, task, seen) -> None:
+    def add_research(made_from, number, seen) -> None:
         if number in seen:
             return
         seen.add(number)
@@ -76,10 +76,9 @@ async def _fill_in_built_from(conn) -> None:
                 int(ref["document_id"]) for ref in _json_list(item["source_document_refs"])
                 if isinstance(ref, dict) and ref.get("document_id"))
             for source in _json_list(item["source_research_ids"]):
-                add_research(made_from, source, own_task, seen)
-            if own_task != task:
-                for run in runs_of[own_task]:
-                    add_run(made_from, run, seen)
+                add_research(made_from, source, seen)
+            for run in runs_of[own_task]:
+                add_run(made_from, run, seen)
 
     def nothing() -> dict[str, set[int]]:
         return {"meeting": set(), "document": set(), "research": set(), "todo": set()}
