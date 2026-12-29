@@ -254,7 +254,7 @@ async def lifespan(app):
         await app.state.db_pool.close()
 
 
-from access import administrator_only, check_items, check_sent, person_asking, readable  # noqa: E402
+from access import administrator_only, check_items, check_sent, meetings_of_todos, person_asking, readable  # noqa: E402
 from services import chat_svc, research_svc, saved_tasks  # noqa: E402
 
 app = FastAPI(title="Meeting Analyzer", lifespan=lifespan, dependencies=[Depends(check_items)])
@@ -3865,6 +3865,7 @@ async def update_workspace_todo(request: Request, workspace_id: int, todo_id: st
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     if source != "manual":
         raise HTTPException(status_code=400, detail="Meeting-derived to-dos must be edited from the meeting to-do route")
+    await _get_workspace_todo_item_by_id(workspace_id, _format_workspace_manual_todo_id(manual_id))
     async with app.state.db_pool.acquire() as conn:
         existing = await conn.fetchrow(
             """SELECT id, workspace_id, task, assignee, due_date, notes, status,
@@ -5589,6 +5590,8 @@ async def _list_workspace_todo_items(workspace_id: int) -> list[dict[str, Any]]:
                ORDER BY wt.updated_at DESC, wt.created_at DESC""",
             workspace_id,
         )
+        meetings_of = await meetings_of_todos(conn, [_format_workspace_manual_todo_id(row["id"]) for row in manual_rows])
+    may = await readable(app.state.db_pool, "meeting", set().union(*meetings_of.values()))
 
     items: list[dict[str, Any]] = []
     for row in meeting_rows:
@@ -5601,7 +5604,8 @@ async def _list_workspace_todo_items(workspace_id: int) -> list[dict[str, Any]]:
         for todo_index, todo in enumerate(_meeting_todos_payload(meeting)):
             items.append(_normalize_workspace_meeting_todo(meeting, todo, todo_index))
     for row in manual_rows:
-        items.append(_normalize_workspace_manual_todo(row))
+        if meetings_of[_format_workspace_manual_todo_id(row["id"])] <= may:
+            items.append(_normalize_workspace_manual_todo(row))
 
     items.sort(key=_workspace_todo_sort_key)
     return items
@@ -7146,6 +7150,20 @@ async def _get_workspace_todo_item_by_id(workspace_id: int, todo_id: str) -> dic
     raise HTTPException(status_code=404, detail="To-do not found")
 
 
+async def _todo_of_task(workspace_id: int, task_row: Any) -> dict[str, Any]:
+    try:
+        return await _get_workspace_todo_item_by_id(workspace_id, task_row["todo_id"])
+    except HTTPException as exc:
+        raise HTTPException(status_code=404, detail=saved_tasks.CLOSED_TASK) from exc
+
+
+async def _todo_record(todo: dict[str, Any]) -> dict[str, list]:
+    """What research has in it when only its title and topic are written yet: the words of the to-do."""
+    async with app.state.db_pool.acquire() as conn:
+        meetings = await meetings_of_todos(conn, [todo["id"]])
+    return saved_tasks.union({"todo": [todo["id"]], "meeting": meetings[todo["id"]]})
+
+
 async def _suggest_related_research_sessions(
     workspace_id: int,
     topic: str,
@@ -7170,7 +7188,7 @@ async def _ensure_task_linked_research_session(
         status="draft",
         linked_todo_id=todo["id"],
         source_research_ids=related_research_ids or [],
-        built_from={},
+        built_from=await _todo_record(todo),
     )
 
 
@@ -7749,7 +7767,8 @@ async def _clone_generate_run_research_session(
         linked_todo_id=todo["id"],
         source_research_ids=resolved_related_ids,
         source_document_refs=source_document_refs,
-        built_from={"research": [source_data["id"]]} if built_from is None else built_from,
+        built_from=saved_tasks.union(
+            {"research": [source_data["id"]]} if built_from is None else built_from, await _todo_record(todo)),
     )
     await _update_research_session(
         cloned_research_id,
@@ -7777,7 +7796,7 @@ async def _create_generate_task_run(
     preserve_downstream_state: bool = False,
 ) -> Any:
     task_data = dict(task_row)
-    todo = await _get_workspace_todo_item_by_id(workspace_id, task_data["todo_id"])
+    todo = await _todo_of_task(workspace_id, task_data)
     seed = seed_state or _serialize_generate_task_row(task_row)
     resolved_template = (artifact_template or seed.get("artifact_template") or "requirements").strip() or "requirements"
     config = _get_template_config(resolved_template)
@@ -7931,12 +7950,12 @@ async def _build_generate_task_payload(
     data["active_run_updated_at"] = active_run_row["updated_at"] if active_run_row else task_data.get("updated_at")
     data["task_created_at"] = task_data.get("created_at")
     data["task_updated_at"] = task_data.get("updated_at")
-    todo = await _get_workspace_todo_item_by_id(workspace_id, data["todo_id"])
+    todo = await _todo_of_task(workspace_id, data)
     async with app.state.db_pool.acquire() as conn:
         run_rows = await conn.fetch(
             """
             SELECT id, run_number, title, status, current_step, is_stale, latest_document_id, created_at, updated_at,
-                   built_from
+                   built_from, selected_todo_ids
             FROM generate_task_runs
             WHERE task_id = $1
             ORDER BY run_number DESC, id DESC
@@ -7944,7 +7963,18 @@ async def _build_generate_task_payload(
             task_data["id"],
         )
     chat_lines = [line for line in _json_list(task_data.get("template_chat_history")) if isinstance(line, dict)]
-    run_records = [saved_tasks.record_of(item["built_from"]) for item in run_rows]
+    todos_of_runs = [[data["todo_id"], *_coerce_str_list(item["selected_todo_ids"])] for item in run_rows]
+    run_records = [
+        saved_tasks.with_todos(saved_tasks.record_of(item["built_from"]), todo_ids)
+        for item, todo_ids in zip(run_rows, todos_of_runs)
+    ]
+    # A line saved before to-dos were noted down can have used those of any run.
+    every_todo = [todo_id for todo_ids in todos_of_runs for todo_id in todo_ids]
+    chat_lines = [
+        {**line, "built_from": saved_tasks.with_todos(saved_tasks.record_of(line["built_from"]), every_todo)}
+        if "built_from" in line else line
+        for line in chat_lines
+    ]
     reach = await saved_tasks.reach_of(
         app.state.db_pool, [data], [*run_records, *saved_tasks.chat_records(chat_lines)])
     saved_tasks.leave_out(data, reach)
@@ -8032,15 +8062,12 @@ async def _list_generate_task_sessions(workspace_id: int) -> list[dict[str, Any]
     sessions = []
     payloads = [_serialize_generate_task_row(row) for row in rows]
     reach = await saved_tasks.reach_of(app.state.db_pool, payloads)
+    todos = {item["id"]: item for item in await _list_workspace_todo_items(workspace_id)}
     for payload in payloads:
         payload = saved_tasks.for_page(saved_tasks.leave_out(payload, reach))
-        try:
-            todo = await _get_workspace_todo_item_by_id(workspace_id, payload["todo_id"])
-            payload["todo_task"] = todo.get("task") or ""
-            payload["todo_status"] = todo.get("status") or "incomplete"
-        except HTTPException:
-            payload["todo_task"] = ""
-            payload["todo_status"] = "incomplete"
+        todo = todos.get(payload["todo_id"], {})
+        payload.setdefault("todo_task", todo.get("task") or "")
+        payload["todo_status"] = todo.get("status") or "incomplete"
         payload["can_create"] = not bool(_build_generate_review_blockers(payload))
         sessions.append(payload)
     return sessions
@@ -8143,6 +8170,7 @@ async def _reset_generate_task_step(workspace_id: int, task_id: int, step: str) 
     task_row, active_run_row, _ = await _fetch_generate_task_rows(workspace_id, task_id)
     if not active_run_row:
         raise ValueError("No active run")
+    await _todo_of_task(workspace_id, task_row)
     run_id = active_run_row["id"]
     async with app.state.db_pool.acquire() as conn:
         if step == "research":
@@ -8375,6 +8403,8 @@ async def _update_generate_task_session_row(
     brings_notes = built_from is not None and any(getattr(updates, part) is not None for part in saved_tasks.AI_PARTS)
     keep_hidden_notes = notes_hidden and not brings_notes
     typed_answers = updates.answers
+    if updates.title == saved_tasks.HIDDEN_TASK_TITLE:
+        updates = updates.model_copy(update={"title": None})
     if keep_hidden_notes:
         updates = updates.model_copy(update=dict.fromkeys(("answers", *saved_tasks.AI_PARTS)))
     picks = {
@@ -8568,7 +8598,7 @@ async def _update_generate_task_session_row(
             json.dumps(picks["selected_meeting_ids"]),
             json.dumps(picks["selected_document_ids"]),
             json.dumps(picks["selected_research_ids"]),
-            json.dumps(updates.selected_todo_ids if updates.selected_todo_ids is not None else current["selected_todo_ids"]),
+            json.dumps(picks["selected_todo_ids"]),
             json.dumps(updates.selected_todo_people if updates.selected_todo_people is not None else current["selected_todo_people"]),
             json.dumps(picks["related_research_ids"]),
             updates.linked_research_id if updates.linked_research_id is not None else saved.get("linked_research_id"),

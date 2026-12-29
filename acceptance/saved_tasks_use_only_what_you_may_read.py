@@ -379,6 +379,139 @@ async def pick_taken_out(app):
     say(f"Ann takes the picks out later: private for Bob: {task.told(seen) or 'none'}", not task.told(seen))
 
 
+async def todo_from_a_meeting(app):
+    """A to-do is a sentence out of a meeting: a task made from it, or with it picked, closes with that meeting."""
+    for case in ("the to-do it was made for", "a to-do picked in it", "a to-do picked and taken out again"):
+        for lost in ("moved away", "deleted"):
+            await one_todo(app, case, lost)
+
+
+async def todo_in_a_task_from_before(app):
+    """Tasks saved before sources were noted down: the to-dos in them still say which meeting they came from."""
+    for case in ("the to-do it was made for", "a to-do picked in it"):
+        for lost in ("moved away", "deleted"):
+            await one_todo(app, case, lost, from_before=True)
+
+
+async def todo_gone_or_moved(app):
+    """When nobody can tell where a to-do is from, it is hidden. That it was typed by hand has to be certain."""
+    for case in ("the to-do it was made for", "a to-do picked in it"):
+        for lost in UNCLEAR:
+            for from_before in (False, True):
+                await one_todo(app, case, lost, from_before)
+
+
+UNCLEAR = ("to-do typed by hand and deleted", "to-do gone from its meeting's list", "to-do without its link to a meeting",
+           "to-do moved to a private meeting")
+GONE = "its to-do is no longer available"
+
+
+async def one_todo(app, case, lost, from_before=False):
+    label = f"{'task from before, ' if from_before else ''}{case}, {'' if lost in UNCLEAR else 'meeting '}{lost}"
+    in_a_list = lost not in UNCLEAR or lost == "to-do gone from its meeting's list"
+    home, place = await app.workspace("ann"), await app.workspace("ann", "bob")
+    word = f"private-todo-{uuid.uuid4().hex[:8]}"
+    meeting = await app.sql(
+        "INSERT INTO meetings (title, summary, transcript, todos, workspace_id, user_id)"
+        " VALUES ('A talk', 'A talk', 'A talk', $1::jsonb, $2, 'ann') RETURNING id",
+        json.dumps([{"task": f"Write about {word}"}] if in_a_list else []), place)
+    base = f"/workspaces/{place}/generate/tasks"
+
+    async def must(person, method, path, body=None):
+        status, text, _ = await app.ask(person, method, path, body)
+        if status != 200:
+            raise SystemExit(f"FAILED: {person} {method} {path} gave {status}: {text[-500:]}")
+        return json.loads(text.strip().splitlines()[-1])
+
+    if not in_a_list:
+        typed = (await must("ann", "POST", f"/workspaces/{place}/todos", {"task": f"Write about {word}"}))["todo"]["id"]
+        if "typed by hand" not in lost:
+            await app.sql("UPDATE workspace_todos SET source_type = 'meeting', source_meeting_id = $1 WHERE id = $2",
+                          meeting, int(typed.split(":")[1]))
+    from_meeting = next(item["id"] for item in await must("ann", "GET", f"/workspaces/{place}/todos")
+                        if word in item["task"])
+    todo = from_meeting
+    if case != "the to-do it was made for":
+        todo = (await must("ann", "POST", f"/workspaces/{place}/todos", {"task": "Write the plan"}))["todo"]["id"]
+    task = (await must("ann", "POST", base, {"todo_id": todo}))["id"]
+    say(f"{label}: the to-do's meeting is picked by itself, or not at all", (await must(
+        "ann", "GET", f"{base}/{task}"))["selected_meeting_ids"] == ([meeting] if todo == from_meeting and "typed by hand" not in lost else []))
+    # Without the meeting itself only the to-do still says where the words are from.
+    picked = [] if todo == from_meeting else [from_meeting]
+    await must("ann", "PATCH", f"{base}/{task}", {"selected_meeting_ids": [], "selected_todo_ids": picked})
+    for step, body in (("research", {}), ("questions", None), ("question-research", {"question_key": "risk"}),
+                       ("question-chat", {"question_key": "risk", "message": "Say more"}), ("answers/autofill", {})):
+        await must("ann", "POST", f"{base}/{task}/{step}", body)
+    if case == "a to-do picked and taken out again":
+        await must("ann", "PATCH", f"{base}/{task}", {"selected_todo_ids": []})
+    if from_before:
+        # Notes marked out of date are hidden from everybody anyway, and would say nothing about the to-do.
+        await app.sql("UPDATE generate_task_runs SET is_stale = FALSE, stale_flags = '[]'")
+        for table in ("generate_task_runs", "research_sessions"):
+            await app.sql(f"ALTER TABLE {table} DROP COLUMN built_from")
+        await app.pool.close()
+        await app.main.init_db()  # what the app does when it starts
+        app.pool = app.main.app.state.db_pool
+    shown = json.dumps(await must("bob", "GET", f"{base}/{task}"))
+    say(f"{label}, before: Bob sees it", word in shown)
+    listed = [item["id"] for item in await must("bob", "GET", f"/workspaces/{place}/research")]
+    say(f"{label}, before: it has research of its own", len(listed) >= 2)
+    chat = (await must("bob", "POST", f"/workspaces/{place}/chat/sessions", {}))["id"]
+
+    if lost == "moved away":
+        await app.sql("UPDATE meetings SET workspace_id = $1 WHERE id = $2", home, meeting)
+    elif lost == "deleted":
+        await app.sql("DELETE FROM meetings WHERE id = $1", meeting)
+    elif lost == "to-do gone from its meeting's list":
+        await app.sql("UPDATE meetings SET todos = '[]', action_items = '[]' WHERE id = $1", meeting)
+    else:
+        number = int(from_meeting.split(":")[1])
+        if lost == "to-do typed by hand and deleted":
+            await app.sql("DELETE FROM workspace_todos WHERE id = $1", number)
+        else:
+            private = None if "without" in lost else await app.sql(
+                "INSERT INTO meetings (title, summary, transcript, workspace_id, user_id)"
+                " VALUES ('Another', 'Another', 'Another', $1, 'ann') RETURNING id", home)
+            await app.sql("UPDATE workspace_todos SET source_meeting_id = $1 WHERE id = $2", private, number)
+    ann_may = lost in ("moved away", "to-do moved to a private meeting")
+    paths = {"task list": base, "task": f"{base}/{task}", "research list": f"/workspaces/{place}/research",
+             "to-dos": f"/workspaces/{place}/todos", "all chats": f"/workspaces/{place}/chat/sessions",
+             "library": "/library"}
+    paths.update({f"research {number}": f"/workspaces/{place}/research/{number}" for number in listed})
+    for person in ("bob",) if ann_may else ("bob", "ann"):
+        for name, path in paths.items():
+            status, text, sent = await app.ask(person, "GET", path)
+            say(f"{label}, {name}, {person}: {'private' if word in text + sent else 'none'}, {status}",
+                word not in text + sent and status < 500)
+        kept = next((item for item in await must(person, "GET", base) if item["id"] == task), None)
+        say(f"{label}, task list, {person}: the task is still listed", kept is not None)
+        if case == "the to-do it was made for":
+            say(f"{label}, task list, {person}: it says why its title is hidden", GONE in kept["title"])
+            status, text, _ = await app.ask(person, "GET", f"{base}/{task}")
+            say(f"{label}, opening it, {person}: it says why it can't, {status}", status == 404 and GONE in text)
+        for step, body in (("research", {}), ("questions", None), ("answers/autofill", {"overwrite": True}),
+                           ("question-chat", {"question_key": "risk", "message": "Say more"}), ("deliverable", {})):
+            status, text, sent = await app.ask(person, "POST", f"{base}/{task}/{step}", body)
+            say(f"{label}, {step}, {person}: {'private' if word in text + sent else 'none'}, {status}",
+                word not in text + sent and status < 500)
+        for name, path, body in (
+            ("chat", "/v1/chat/turn", {"messages": [{"role": "user", "content": "Say more"}], "workspace_id": place,
+                                       "chat_session_id": chat, "include_research_ids": listed}),
+            ("live questions", f"/workspaces/{place}/live-qa", {"question": "Say more", "research_ids": listed}),
+            ("research questions", f"/workspaces/{place}/research/refine", {"topic": "Write about it"}),
+        ):
+            _, text, sent = await app.ask(person, "POST", path, body)
+            say(f"{label}, {name}, {person}: {'private' if word in text + sent else 'none'}",
+                bool(sent) and word not in text + sent)
+    if case == "a to-do picked in it":
+        await must("bob", "PATCH", f"{base}/{task}", {"selected_todo_ids": [], "selected_todo_people": []})
+        held = await app.sql("SELECT selected_todo_ids::text FROM generate_task_sessions WHERE id = $1", task)
+        say(f"{label}: Bob saves the page, and the pick he was not shown stays saved", from_meeting in held)
+    if ann_may:
+        _, text, _ = await app.ask("ann", "GET", f"/workspaces/{place}/research")
+        say(f"{label}: Ann, who may read the meeting, still sees it", word in text)
+
+
 async def tasks_from_before(app):
     """Tasks saved by the app as it was: they have no record of what their notes were made from.
 
@@ -473,7 +606,8 @@ async def run(folder, database):
         await app.sql("INSERT INTO users (id, email, name) VALUES ($1, $1 || '@example.com', $1)", person)
     only = sys.argv[1:]
     for part in (every_step, an_earlier_try, what_stays, made_again, lost_during_a_step, pick_taken_out,
-                 looked_up_by_number, tasks_from_before):
+                 looked_up_by_number, todo_from_a_meeting, todo_in_a_task_from_before, todo_gone_or_moved,
+                 tasks_from_before):
         if not only or part.__name__ in only:
             await part(app)
     recorder.shutdown()
