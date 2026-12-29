@@ -371,7 +371,7 @@ async def list_chat_session_messages(pool, workspace_id: int, session_id: int) -
 
 
 def _typed_by(line: dict[str, Any], person: str | None) -> bool:
-    return person is not None and line["asked_by"] == person
+    return person is not None and line.get("asked_by") == person
 
 
 def _without_left_out(lines: list[tuple[bool, dict[str, Any]]]) -> list[dict[str, Any]]:
@@ -404,6 +404,18 @@ async def chat_history_for_ai(
             records.append(line["built_from"])
         lines.append((keep, {"role": line["role"], "content": line["content"]}))
     return _without_left_out(lines), union(*records)
+
+
+def task_chat_for_ai(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The lines of a chat of a Generate task that may go to the AI for the person asking.
+
+    services/saved_tasks.py already took out the answers this person may not read.
+    """
+    person = person_asking()
+    return _without_left_out([
+        (line["role"] == "assistant" or _typed_by(line, person), line)
+        for line in lines if isinstance(line, dict) and line.get("role") in ("user", "assistant")
+    ])
 
 
 def _text_of(content: Any) -> str:
