@@ -478,10 +478,12 @@ async def saved_research(app, case):
     number = await newest_research(app, place)
     await in_every_table(app, place, number, private)
     quoted = str(await app.sql("SELECT source_document_refs FROM research_sessions WHERE id = $1", number))
-    say(f"{case}, research: the saved source list quotes the sources",
-        len(told(private, quoted)) == 2)  # the meeting and the document; so the pages below are tested for it
+    if case == MOVED:  # research takes meetings and documents from the workspace itself only
+        say(f"{case}, research: the saved source list quotes the sources",
+            len(told(private, quoted)) == 2)  # the meeting and the document; so the pages below are tested for it
     await saved.lose()
-    await research_is_closed(app, "bob", place, number, private, f"{case}, research", HIDDEN)
+    await research_is_closed(app, "bob", place, number, private, f"{case}, research", HIDDEN,
+                             typed=ASK if saved.asker == "bob" else None)
     pages = await look_at_research(app, "ann", place, number)
     say(f"{case}, research: still there for Ann", bool(told(private, pages["list"]) and told(private, pages["single"])))
     say(f"{case}, research: the page is not told what it was made from", "built_from" not in str(pages))
