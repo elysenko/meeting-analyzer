@@ -570,15 +570,15 @@ async def create_research_session(
 ) -> tuple[int, dict[str, list[int]]]:
     """Save a new item. Gives its number, and its record: built_from with that number added.
 
-    asked_by is who typed the topic, or None when the app wrote it.
+    asked_by is who typed the topic, or None when the app wrote it. Who made it is always the person asking.
     """
     async with pool.acquire() as conn, conn.transaction():
         row = await conn.fetchrow(
             """INSERT INTO research_sessions (
                     workspace_id, title, topic, mode, research_type, status, linked_todo_id, source_research_ids, source_document_refs,
-                    asked_by
+                    asked_by, made_by
                )
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10, $11)
                RETURNING id""",
             workspace_id,
             title or topic[:120],
@@ -590,6 +590,7 @@ async def create_research_session(
             json.dumps(source_research_ids or []),
             json.dumps(source_document_refs or []),
             asked_by,
+            person_asking(),
         )
         record = union(built_from, {"research": [row["id"]]})
         await conn.execute(
@@ -732,7 +733,7 @@ HIDDEN_OLDER_TITLE = "Research, hidden because we can't tell what it was based o
 async def hide_closed_research(pool, items: list[dict[str, Any]]) -> None:
     """Empty the items the person asking may not read. Every item needs its id."""
     reach = await reach_of(pool, [], research_ids=[item["id"] for item in items])
-    closed = [item for item in items if not reach.allows("research", item["id"])]
+    closed = [item for item in items if not reach.shows(item["id"])]
     if not closed:
         return
     # Looked up here, so that no page is ever told who typed a topic.

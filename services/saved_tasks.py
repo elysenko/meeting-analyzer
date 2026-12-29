@@ -6,12 +6,15 @@ changed by it: what is left out comes back when the person may read it again.
 
 built_from, on a run, a research item and an assistant line, says what the AI-made text came from: kind -> numbers.
 A to-do has its id there, next to the meetings it came from at that time: a deleted one leaves no trace in those.
+
+made_by, on a run and a research item, is who started it. That person still sees it when nobody can tell any more where
+its to-do is from, because the meetings in built_from are still checked. Only showing goes by it, never use as a source.
 """
 import json
 from datetime import datetime, timezone
 from typing import Any
 
-from access import RULES, meetings_of_todos, readable
+from access import RULES, meetings_of_todos, person_asking, readable
 
 PICKS = {
     "selected_meeting_ids": "meeting",
@@ -25,7 +28,7 @@ CLOSED_TASK = "This task can't be opened, because its to-do is no longer availab
 # Older research without a record. What it was made from is known only when none of these traces of a source is there.
 # The first version in this repository, of 23 April 2026, already saved them; of older reports nobody knows.
 _RESEARCH_RECORDS = """
-    SELECT id, linked_todo_id, COALESCE(built_from, CASE
+    SELECT id, linked_todo_id, made_by, COALESCE(built_from, CASE
         WHEN status = 'completed' AND linked_todo_id IS NULL AND created_at >= '2026-04-23T00:00:00Z'
              AND source_document_refs = '[]'::jsonb AND source_research_ids = '[]'::jsonb
              AND (refinement IS NULL OR refinement IN ('{}'::jsonb, 'null'::jsonb))
@@ -61,15 +64,40 @@ def todos_in(task: dict[str, Any]) -> list[str]:
     return [todo_id for todo_id in (task.get("todo_id"), *(task.get("selected_todo_ids") or [])) if todo_id]
 
 
-class Reach:
-    """What the person asking may read, of the numbers looked up. research: number -> its record, None when not known."""
+def _made_by_person_asking(made_by: str | None) -> bool:
+    return bool(made_by) and made_by == person_asking()
 
-    def __init__(self, may: dict[str, set[int]], exist: dict[str, set[int]],
-                 research: dict[int, dict[str, list[int]] | None], todos: dict[str, set[int]]):
-        self.may, self.exist, self.research, self.todos = may, exist, research, todos
+
+def _within(record: dict[str, list[int]] | None, may: dict[str, set[int]]) -> bool:
+    return record is not None and all(set(ids) <= may.get(kind, set()) for kind, ids in record.items())
+
+
+class Reach:
+    """What the person asking may read, of the numbers looked up. research: number -> its record, None when not known.
+
+    maker_may is only for showing people their own work: there a to-do nobody can place is no reason to hide it.
+    """
+
+    def __init__(self, may: dict[str, set[int]], maker_may: dict[str, set[int]], exist: dict[str, set[int]],
+                 research: dict[int, dict[str, list[int]] | None], makers: dict[int, str | None],
+                 todos: dict[str, set[int]]):
+        self.may, self.maker_may, self.exist = may, maker_may, exist
+        self.research, self.makers, self.todos = research, makers, todos
 
     def covers(self, record: dict[str, list[int]] | None) -> bool:
-        return record is not None and all(set(ids) <= self.may.get(kind, set()) for kind, ids in record.items())
+        return _within(record, self.may)
+
+    def covers_for_maker(self, record: dict[str, list[int]] | None) -> bool:
+        return _within(record, self.maker_may)
+
+    def shows(self, number: int) -> bool:
+        """Whether a page may show this research. Being shown it does not make it a source."""
+        return self.allows("research", number) or (
+            _made_by_person_asking(self.makers.get(number)) and number in self.maker_may["research"])
+
+    def with_meetings(self, record: dict[str, list]) -> dict[str, list]:
+        """Add the known meetings of the to-dos in a record: once a to-do is gone, nobody can look them up."""
+        return union(record, *({"meeting": self.todos[todo_id] - {0}} for todo_id in record.get("todo", ())))
 
     def allows(self, kind: str, number: int | str) -> bool:
         return number in self.may[kind]
@@ -77,7 +105,7 @@ class Reach:
     def origin(self, number: int) -> dict[str, list[int]]:
         """What this research was made from. When that is not known its own number stands for it, and closes the rest."""
         record = self.research.get(number, {})
-        return {"research": [number]} if record is None else record
+        return {"research": [number]} if record is None else self.with_meetings(record)
 
     def record(self, meetings, documents, research) -> dict[str, list[int]]:
         """What an answer made from these picks came from. A pick already deleted adds nothing to an answer."""
@@ -88,9 +116,12 @@ class Reach:
         )
 
 
-async def _research_records(pool, numbers: set[int]) -> dict[int, dict[str, list[int]] | None]:
-    """The records of these research items and of all research named in them, as far as they still exist."""
+async def _research_records(
+    pool, numbers: set[int],
+) -> tuple[dict[int, dict[str, list[int]] | None], dict[int, str | None]]:
+    """The records and the makers of these research items and of all research named in them, as far as they exist."""
     records: dict[int, dict[str, list[int]] | None] = {}
+    makers: dict[int, str | None] = {}
     asked: set[int] = set()
     while numbers:
         async with pool.acquire() as conn:
@@ -98,9 +129,10 @@ async def _research_records(pool, numbers: set[int]) -> dict[int, dict[str, list
         found = {row["id"]: with_todos(record_of(row["built_from"]), [row["linked_todo_id"]] if row["linked_todo_id"] else [])
                  for row in rows}
         records.update(found)
+        makers.update({row["id"]: row["made_by"] for row in rows})
         asked |= numbers
         numbers = set(union(*found.values()).get("research", ())) - asked
-    return records
+    return records, makers
 
 
 async def reach_of(pool, tasks: list[dict[str, Any]], records=(), research_ids=()) -> Reach:
@@ -114,7 +146,7 @@ async def reach_of(pool, tasks: list[dict[str, Any]], records=(), research_ids=(
         if task.get("linked_research_id"):
             wanted["research"].add(task["linked_research_id"])
     made_from = [*records, *(record_of(task.get("built_from")) for task in tasks)]
-    research = await _research_records(pool, wanted["research"].union(union(*made_from).get("research", ())))
+    research, makers = await _research_records(pool, wanted["research"].union(union(*made_from).get("research", ())))
     for kind, ids in union(*made_from, *research.values()).items():
         wanted.setdefault(kind, set()).update(ids)
     todos: dict[str, set[int]] = {}
@@ -124,6 +156,8 @@ async def reach_of(pool, tasks: list[dict[str, Any]], records=(), research_ids=(
         wanted["meeting"].update(*todos.values())
     may = {kind: await readable(pool, kind, ids) for kind, ids in wanted.items() if kind in RULES}
     may["todo"] = {todo_id for todo_id, meetings in todos.items() if meetings <= may["meeting"]}
+    maker_may = {**may, "research": set(may["research"]),
+                 "todo": {todo_id for todo_id, meetings in todos.items() if meetings - {0} <= may["meeting"]}}
     exist = {**may, "research": set(research), "todo": {todo_id for todo_id, meetings in todos.items() if 0 not in meetings}}
     for kind in ("meeting", "document"):
         closed = wanted[kind] - may[kind]
@@ -132,11 +166,11 @@ async def reach_of(pool, tasks: list[dict[str, Any]], records=(), research_ids=(
                 rows = await conn.fetch(
                     f"SELECT id FROM {RULES[kind][0]} WHERE id = ANY($1::bigint[])", list(closed))
             exist[kind] = may[kind] | {row["id"] for row in rows}
-    reach = Reach(may, exist, research, todos)
     # Closing one research item can close another that was made from it.
-    while closed := {number for number in may["research"] if not reach.covers(research.get(number))}:
-        may["research"] -= closed
-    return reach
+    for view in (may, maker_may):
+        while closed := {number for number in view["research"] if not _within(research.get(number), view)}:
+            view["research"] -= closed
+    return Reach(may, maker_may, exist, research, makers, todos)
 
 
 async def allowed_research(pool, numbers) -> set[int]:
@@ -150,8 +184,8 @@ def _sources(task: dict[str, Any], reach: Reach) -> dict[str, list[int]]:
     """What the picks still in this task stand for. Task-made research counts as what it was made from."""
     research = [*task["selected_research_ids"], *task["related_research_ids"], task.get("linked_research_id")]
     return union(
-        {"meeting": task["selected_meeting_ids"], "document": task["selected_document_ids"]},
-        *({"todo": [todo_id], "meeting": reach.todos[todo_id]} for todo_id in todos_in(task)),
+        reach.with_meetings({"meeting": task["selected_meeting_ids"], "document": task["selected_document_ids"],
+                             "todo": todos_in(task)}),
         *(reach.origin(number) for number in research if number),
     )
 
@@ -168,21 +202,27 @@ def _empty(part: Any) -> Any:
 def leave_out(task: dict[str, Any], reach: Reach) -> dict[str, Any]:
     """Take out of a loaded task what the person asking may not read. Adds left_out and sources."""
     record = with_todos(record_of(task.pop("built_from", None)), todos_in(task))
-    if not reach.allows("todo", task["todo_id"]):
+    own = _made_by_person_asking(task.get("made_by")) and reach.covers_for_maker(record)
+
+    def stays(kind: str, number: int | str) -> bool:
+        return reach.allows(kind, number) or own and (
+            kind == "todo" and number in record.get("todo", ()) or kind == "research" and reach.shows(number))
+
+    if not own and not reach.allows("todo", task["todo_id"]):
         task["title"] = task["todo_task"] = HIDDEN_TASK_TITLE
     dropped: dict[str, set] = {"meeting": set(), "document": set(), "research": set(), "todo": set()}
     for field, kind in PICKS.items():
-        closed = {number for number in task[field] if not reach.allows(kind, number)}
+        closed = {number for number in task[field] if not stays(kind, number)}
         task[field] = [number for number in task[field] if number not in closed]
         dropped[kind] |= closed & reach.exist[kind]
     linked = task.get("linked_research_id")
-    if linked and not reach.allows("research", linked):
+    if linked and not stays("research", linked):
         dropped["research"] |= {linked} & reach.exist["research"]
         task["linked_research_id"] = None
         if "grounding_research_id" in task:
             task["grounding_research_id"] = None
     left_out: dict[str, Any] = {kind: len(numbers) for kind, numbers in dropped.items() if numbers}
-    if reach.covers(record):
+    if own or reach.covers(record):
         task["sources"] = union(_sources(task, reach), record)
     else:
         left_out["notes"] = True
@@ -218,11 +258,14 @@ def chat_records(lines: list[dict[str, Any]]) -> list[dict[str, list[int]] | Non
 
 def show_chat(task: dict[str, Any], lines: list[dict[str, Any]], reach: Reach, runs) -> None:
     """Put the outline chat in the task. A line without a record can come from any run of the task."""
+    # leave_out marks the notes as left out when the run is not this person's own, or not all of it is open to them.
+    own = _made_by_person_asking(task.get("made_by")) and not task["left_out"].get("notes")
     shown = []
     for line in lines:
         if line.get("role") != "user":
             made_from = [record_of(line.get("built_from"))] if "built_from" in line else runs
-            if not all(reach.covers(record) for record in made_from):
+            if not (all(reach.covers(record) for record in made_from)
+                    or own and all(reach.covers_for_maker(record) for record in made_from)):
                 continue
             task["sources"] = union(task["sources"], *made_from)
         shown.append({key: value for key, value in line.items() if key != "built_from"})
@@ -276,8 +319,8 @@ def without_who_typed(question_research: dict[str, Any]) -> dict[str, Any]:
 
 
 def for_page(session: dict[str, Any]) -> dict[str, Any]:
-    """A task as the page gets it: the numbers it was made from and who typed the chat lines stay here."""
-    page = {key: value for key, value in session.items() if key != "sources"}
+    """A task as the page gets it: the numbers it was made from, who made it and who typed the chat lines stay here."""
+    page = {key: value for key, value in session.items() if key not in ("sources", "made_by")}
     if "template_chat_history" in page:
         page["template_chat_history"] = _without_names(page["template_chat_history"])
     if "question_research" in page:
